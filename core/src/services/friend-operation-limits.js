@@ -1,3 +1,29 @@
+
+// Persistent-session async operation tracking.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  withSelfEchoTicket = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:withSelfEchoTicket', withSelfEchoTicket);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  helpWater = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:helpWater', helpWater);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  helpWeed = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:helpWeed', helpWeed);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  helpInsecticide = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:helpInsecticide', helpInsecticide);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  stealHarvest = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:stealHarvest', stealHarvest);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  putPlantItems = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:putPlantItems', putPlantItems);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  putPlantItemsDetailed = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:putPlantItemsDetailed', putPlantItemsDetailed);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  putInsects = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:putInsects', putInsects);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  putWeeds = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:putWeeds', putWeeds);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  putInsectsDetailed = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:putInsectsDetailed', putInsectsDetailed);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  putWeedsDetailed = require('./business-state').wrapBusinessFunction('services/friend-operation-limits.js:putWeedsDetailed', putWeedsDetailed);
+}
 const { toNum, log, sleep } = require('../utils/utils');
 const { getPlantByFruitId, getItemById } = require('../config/gameConfig');
 const { getUserState } = require('../utils/network');
@@ -337,7 +363,7 @@ async function helpInsecticide(gid, landIds, checkExpLimit = false) {
 /**
  * Steal harvest from a friend's lands (bulk or single).
  */
-async function stealHarvest(gid, landIds) {
+async function stealHarvest(gid, landIds, { all = true, linkedHarvestGuard } = {}) {
   // 好友 Harvest 的批量失败→逐地回退是成熟竞速常态。所有入口（定时偷菜、
   // 重点盯梢、帮助/捣乱顺带偷、手动偷）都在唯一 API 层续上短竞速窗口，
   // 避免上层遗漏导致成熟竞争的预期业务失败累计进异常降速阈值。
@@ -346,14 +372,14 @@ async function stealHarvest(gid, landIds) {
     types.HarvestRequest.create({
       land_ids: landIds,
       host_gid: toLong(gid),
-      is_all: true,
+      is_all: all,
     })
   ).finish();
   const reply = await withSelfEchoTicket('Harvest', gid, landIds, async () => {
     const { body } = await sendMsgAsync(
       'gamepb.plantpb.PlantService',
       'Harvest',
-      payload
+      payload, undefined, linkedHarvestGuard ? { linkedHarvestGuard } : undefined
     );
     return types.HarvestReply.decode(body);
   });
@@ -571,3 +597,15 @@ module.exports = {
   putInsectsDetailed,
   putWeedsDetailed,
 };
+
+// Persistent-session data capsule. No handles, functions or in-flight work.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  const { registerDataState, restoreContainer } = require('./business-state');
+  registerDataState('services/friend-operation-limits.js', () => ({ operationLimits, lastResetDate, canGetHelpExp, helpAutoDisabledByLimit, localBadOperationCount }), value => {
+      restoreContainer(operationLimits, value.operationLimits);
+      lastResetDate = value.lastResetDate;
+      canGetHelpExp = value.canGetHelpExp;
+      helpAutoDisabledByLimit = value.helpAutoDisabledByLimit;
+      localBadOperationCount = value.localBadOperationCount;
+  }, { });
+}

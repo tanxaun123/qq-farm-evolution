@@ -12,6 +12,8 @@ let localTimeAtSync = 0;
 
 // ============ 类型转换 ============
 function toLong(val) {
+    if (Long.isLong(val)) return val;
+    if (typeof val === 'string') return Long.fromString(val);
     return Long.fromNumber(val);
 }
 
@@ -54,6 +56,12 @@ function syncServerTime(ms) {
     localTimeAtSync = Date.now();
 }
 
+function getServerClockSnapshot() { return { serverTimeMs, localTimeAtSync }; }
+function restoreServerClockSnapshot(value) {
+    serverTimeMs = Number(value?.serverTimeMs) || 0;
+    localTimeAtSync = Number(value?.localTimeAtSync) || 0;
+}
+
 /**
  * 将时间戳归一化为秒级
  * 大于 1e12 认为是毫秒级，转换为秒级
@@ -77,6 +85,7 @@ function normalizeMeta(meta) {
 function resolveModuleTag(moduleName) {
     const moduleMap = {
         farm: '农场',
+        ranch: '牧场',
         friend: '好友',
         warehouse: '仓库',
         task: '任务',
@@ -91,6 +100,7 @@ function inferModuleFromTag(tag) {
     const t = String(tag || '').trim();
     const tagMap = {
         农场: 'farm',
+        牧场: 'ranch',
         商店: 'warehouse',
         购买: 'warehouse',
         仓库: 'warehouse',
@@ -164,6 +174,6 @@ function randomDelay(minMs, maxMs) {
 module.exports = {
     toLong, toNum, now,
     setLogHook,
-    getServerTimeSec, getServerTimeMs, syncServerTime, toTimeSec,
+    getServerTimeSec, getServerTimeMs, syncServerTime, toTimeSec, getServerClockSnapshot, restoreServerClockSnapshot,
     log, logWarn, sleep, randomDelay,
 };

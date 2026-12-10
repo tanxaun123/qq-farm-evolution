@@ -1,3 +1,52 @@
+const { prepareMengkaNtAccount } = require('./mengka-nt-bridge');
+const { hasAccountSubject } = require('./admin-account-access');
+const { stripHarvestLinkFields } = require('../models/harvest-links');
+
+const LOG_SNAPSHOT_LIMIT = 100;
+const logAccountId = log => String(log.accountId || log.id || "");
+
+function createLogSnapshotEmitter({
+  provider, getSocketSession, canAccessAccount, getAccessibleAccountIdsForUser,
+}, { afterClear = false } = {}) {
+  const runtimeByView = new Map();
+  let history;
+
+  return (socket) => {
+    const accountId = socket.data.accountId;
+    const currentUser = getSocketSession(socket);
+    if (typeof accountId !== "string" || !hasAccountSubject(currentUser)) return;
+    if (accountId && !canAccessAccount({ currentUser }, accountId)) return;
+
+    const accessibleIds = new Set(getAccessibleAccountIdsForUser(currentUser).map(String));
+    const inScope = id => id !== "" && accessibleIds.has(id) && (!accountId || id === accountId);
+    const view = accountId || "all";
+
+    if (typeof provider.getLogs === "function") {
+      if (!runtimeByView.has(accountId)) {
+        const logs = provider.getLogs(accountId, { limit: LOG_SNAPSHOT_LIMIT });
+        runtimeByView.set(accountId, Array.isArray(logs) ? logs : []);
+      }
+      socket.emit("logs:snapshot", {
+        accountId: view,
+        logs: runtimeByView.get(accountId).filter(log => {
+          const id = logAccountId(log);
+          return (!accountId && !id) || inScope(id);
+        }),
+      });
+    }
+    if (afterClear || typeof provider.getAccountLogs === "function") {
+      if (history === undefined) {
+        const logs = provider.getAccountLogs?.(afterClear ? 300 : LOG_SNAPSHOT_LIMIT);
+        history = Array.isArray(logs) ? logs : [];
+      }
+      socket.emit("account-logs:snapshot", {
+        ...(afterClear && { accountId: view }),
+        logs: history.filter(log => inScope(logAccountId(log))),
+      });
+    }
+  };
+}
+
 function createLogQuery(query) {
   return {
     limit: Number.parseInt(query.limit) || 100,
@@ -16,7 +65,7 @@ function isAdminUser(user) {
 }
 
 function hasWxRefreshIdentity(account) {
-  return !!String((account && account.wxid) || "").trim();
+  return account?.platform === "wx" && !!String(account.wxid || "").trim();
 }
 
 const PROTECTED_WX_CREDENTIAL_FIELDS = [
@@ -37,7 +86,7 @@ function stripProtectedWxCredentials(source) {
   return result;
 }
 
-const CLIENT_VERSION_RE = /^\d+(?:\.\d+){2,4}_\d{8}$/;
+const { CLIENT_VERSION_RE } = require('../runtime/client-runtime-version');
 
 function parseOfficialGatewayUrl(value) {
   const raw = String(value || "").trim();
@@ -71,10 +120,53 @@ function syncGatewayClientVersion(gateway, store, updateRuntimeConfig) {
   return !!savedSystemConfig;
 }
 
+function registerHarvestLinkRoutes({ app, store, canAccessAccount }) {
+  const path = "/api/accounts/:id/harvest-link";
+
+  function withAccount(handler) {
+    return (req, res) => {
+      if (!hasAccountSubject(req.currentUser)) {
+        return res.status(401).json({ ok: false, error: "未登录" });
+      }
+      const accountId = String(req.params.id || "").trim();
+      if (!canAccessAccount(req, accountId)) {
+        return res.status(403).json({ ok: false, error: "无权访问此账号" });
+      }
+      try {
+        return handler(req, res, accountId);
+      } catch {
+        return res.status(500).json({ ok: false, error: "无法读取或保存账号关联" });
+      }
+    };
+  }
+
+  app.get(path, withAccount((req, res, accountId) => {
+    const data = store.getHarvestLinkSettings(accountId);
+    if (!data) return res.status(404).json({ ok: false, error: "账号不存在" });
+    return res.json({ ok: true, data });
+  }));
+
+  app.put(path, withAccount((req, res, accountId) => {
+    const body = req.body;
+    if (!body || typeof body !== "object" || Object.keys(body).length !== 1 || !Object.hasOwn(body, "mainAccountId")
+        || (body.mainAccountId !== null && (typeof body.mainAccountId !== "string" || !body.mainAccountId.trim()))) {
+      return res.status(400).json({ ok: false, error: "请选择大号，或提交 null 解除关联" });
+    }
+    const selectedId = body.mainAccountId?.trim() || null;
+    if (selectedId && !canAccessAccount(req, selectedId)) {
+      return res.status(403).json({ ok: false, error: "无权访问所选账号" });
+    }
+    const result = store.setHarvestLink(accountId, selectedId);
+    if (result.error) return res.status(result.status).json({ ok: false, error: result.error });
+    return res.json({ ok: true, data: result.data });
+  }));
+}
+
 function registerAdminAccountRoutes({
   app,
   provider,
   getIo,
+  getSocketSession,
   addOrUpdateAccount,
   deleteAccount,
   findAccountByRef,
@@ -83,30 +175,26 @@ function registerAdminAccountRoutes({
   resolveAccountReference,
   canAccessAccount,
   getAccessibleAccountIdsFromRequest,
-  userStore,
+  getAccessibleAccountIdsForUser,
   sendProviderError,
   store,
   updateRuntimeConfig,
 }) {
+  const snapshotOptions = { provider, getSocketSession, canAccessAccount, getAccessibleAccountIdsForUser };
+
+  function accountView(req) {
+    const currentUser = req.currentUser;
+    if (!currentUser) return { accounts: [], nextId: 1 };
+    const data = provider.getAccounts();
+    const visible = isAdminUser(currentUser) && req.mengkaNtBridge !== true
+      ? data.accounts
+      : data.accounts.filter(account => account.username === currentUser.username);
+    return { ...data, accounts: visible.map(stripProtectedWxCredentials) };
+  }
+
   app.get("/api/accounts", (req, res) => {
     try {
-      const currentUser = req.currentUser;
-      let data;
-      if (currentUser) {
-        const accounts = provider.getAccounts();
-        data =
-          currentUser.role === "admin" || currentUser.role === "super_admin"
-            ? accounts
-            : {
-                ...accounts,
-                accounts: accounts.accounts.filter(
-                  (account) => account.username === currentUser.username,
-                ),
-              };
-      } else {
-        data = { accounts: [], nextId: 1 };
-      }
-      res.json({ ok: true, data });
+      res.json({ ok: true, data: accountView(req) });
     } catch (error) {
       res.status(500).json({ ok: false, error: error.message });
     }
@@ -182,7 +270,8 @@ function registerAdminAccountRoutes({
       const accountRef =
         body.id || body.accountId || body.uin || req.headers["x-account-id"];
       const account = findAccountByRef(getAccountsForUser(), accountRef);
-      if (!account || !account.id) {
+      const accountId = String(account?.id || "");
+      if (!accountId || !canAccessAccount(req, accountId)) {
         return res.status(404).json({ ok: false, error: "Account not found" });
       }
 
@@ -193,15 +282,14 @@ function registerAdminAccountRoutes({
         return res.status(400).json({ ok: false, error: "Missing remark" });
       }
 
-      const accountId = String(account.id);
-      const data = addOrUpdateAccount({ id: accountId, name: remark });
+      addOrUpdateAccount({ id: accountId, name: remark });
       if (provider && typeof provider.setRuntimeAccountName === "function") {
         provider.setRuntimeAccountName(accountId, remark);
       }
       if (provider && provider.addAccountLog) {
         provider.addAccountLog("update", `更新账号备注: ${  remark}`, accountId, remark);
       }
-      res.json({ ok: true, data });
+      res.json({ ok: true, data: accountView(req) });
     } catch (error) {
       res.status(500).json({ ok: false, error: error.message });
     }
@@ -210,7 +298,22 @@ function registerAdminAccountRoutes({
   app.post("/api/accounts", async (req, res) => {
     try {
       const rawBody = req.body && typeof req.body === "object" ? req.body : {};
-      const body = stripProtectedWxCredentials(rawBody);
+      let bridgeAccount = null;
+      // Older plugin configurations post this exact QQ/UIN payload to the
+      // regular account endpoint. Bind it using the same owner and QQ checks.
+      const qqBridgePayload = rawBody.platform === 'qq' && rawBody.qq && rawBody.qq === rawBody.uin
+        && typeof rawBody.code === 'string' && Object.keys(rawBody).every(key =>
+          ['id', 'name', 'code', 'platform', 'uin', 'qq'].includes(key));
+      if (req.mengkaNtBridge === true || qqBridgePayload) {
+        if (!req.currentUser) return res.status(401).json({ ok: false, error: '未登录' });
+        // Authorize before looking up or comparing another account's QQ binding.
+        if (rawBody.id && !canAccessAccount(req, resolveAccountReference(rawBody.id))) {
+          return res.status(403).json({ ok: false, error: '无权访问此账号' });
+        }
+        bridgeAccount = prepareMengkaNtAccount(rawBody, getAccountsForUser(), req.currentUser, resolveAccountReference);
+        if (bridgeAccount.error) return res.status(bridgeAccount.status).json({ ok: false, error: bridgeAccount.error });
+      }
+      const body = stripHarvestLinkFields(stripProtectedWxCredentials(bridgeAccount ? bridgeAccount.body : rawBody));
       const gateway = parseOfficialGatewayUrl(body.gatewayUrl);
       if (body.gatewayUrl && !gateway) {
         return res.status(400).json({ ok: false, error: "WebSocket URL 无效或缺少有效的 code/ver" });
@@ -219,26 +322,20 @@ function registerAdminAccountRoutes({
       delete body.gatewayUrl;
       const currentUser = req.currentUser;
       const isUpdate = !!body.id;
-      const isAdmin =
-        currentUser &&
-        (currentUser.role === "admin" || currentUser.role === "super_admin");
+      const isAdmin = isAdminUser(currentUser);
 
       if (isUpdate && currentUser && !isAdmin) {
         if (!canAccessAccount(req, resolveAccountReference(body.id))) {
           return res.status(403).json({ ok: false, error: "无权访问此账号" });
         }
+        delete body.username;
       }
 
-      if (!isUpdate && currentUser && !isAdmin) {
-        const accountCount = getAccountsForUser(currentUser.username).length;
-        const accountLimit =
-          currentUser.accountLimit || userStore.DEFAULT_ACCOUNT_LIMIT || 2;
-        if (accountCount >= accountLimit) {
-          return res.status(403).json({
-            ok: false,
-            error: `账号数量已达上限（${  accountLimit  }个），请购买额度卡密增加额度`,
-          });
-        }
+      const bridgeResponse = state => ({ source: 'mengka_nt', state, startPolicy: 'new_or_confirmed_offline' });
+      if (bridgeAccount?.existing && bridgeAccount.existing.code === body.code
+          && bridgeAccount.existing.name === body.name) {
+        return res.json({ ok: true, data: accountView(req), startup: { queued: false, autoRefreshEnabled: false },
+          bridge: bridgeResponse('unchanged') });
       }
 
       const resolvedId = isUpdate ? resolveAccountReference(body.id) : "";
@@ -246,8 +343,13 @@ function registerAdminAccountRoutes({
         ? { ...body, id: resolvedId || String(body.id) }
         : body;
 
+      const wxScan = Boolean(body.wxSessionId && body.wxid && currentUser && nextAccount.platform === "wx");
+      const existingWxScan = isUpdate && wxScan;
+      if (body.wxSessionId && (!wxScan || typeof body.code !== "string" || !body.code.trim() || body.code.length > 512)) {
+        return res.status(400).json({ ok: false, error: "微信扫码会话或农场登录码无效，请重新扫码" });
+      }
       // 扫码凭证只允许由同一登录用户持有的短期会话写入账号。
-      if (body.wxSessionId && body.wxid && currentUser) {
+      if (wxScan) {
         const wxLoginAdapter = require("../services/wx-login-adapter");
         const pending = wxLoginAdapter.peekPendingWxInfo(
           body.wxSessionId,
@@ -311,20 +413,81 @@ function registerAdminAccountRoutes({
 
       if (!isUpdate && currentUser) nextAccount.username = currentUser.username;
       const wxLoginAdapter = require("../services/wx-login-adapter");
+      const lookup = id => getAccountsForUser().find(account => String(account.id) === String(id));
+      const original = existingWxScan ? lookup(nextAccount.id) : null;
+      if (existingWxScan && (!original || original.platform !== "wx" || !canAccessAccount(req, nextAccount.id))) {
+        return res.status(original ? 403 : 404).json({ ok: false, error: "无法为此账号保存微信扫码授权" });
+      }
+      if (existingWxScan) {
+        delete nextAccount.username;
+        delete nextAccount.autoLogin;
+      }
+      const originalGeneration = original?.credentialGeneration;
+      const originalOwner = original?.username;
+      const scanUser = currentUser?.username;
+      const scanOwner = existingWxScan ? originalOwner : scanUser;
+      let savedScan;
+      let bridgeCodeChanged = false;
       const saveAccount = () => {
-        if (body.wxSessionId && body.wxid && currentUser) {
+        if (bridgeAccount?.existing) {
+          const latest = lookup(nextAccount.id);
+          if (!latest || latest.platform !== 'qq' || String(latest.qq || latest.uin || '') !== body.qq
+              || latest.username !== currentUser.username || !canAccessAccount(req, nextAccount.id)) {
+            const error = new Error('账号绑定已变化，请重新读取账号列表后推送');
+            error.statusCode = 409;
+            throw error;
+          }
+          if (latest.code !== bridgeAccount.existing.code && latest.code !== body.code) {
+            const error = new Error('已有更新的登录码，请重新读取账号后推送');
+            error.statusCode = 409;
+            throw error;
+          }
+          bridgeCodeChanged = latest.code !== body.code;
+        }
+        if (wxScan) {
           const latest = wxLoginAdapter.peekPendingWxInfo(body.wxSessionId, body.wxid, currentUser.username);
-          if (!latest) throw new Error("微信扫码会话无效或已过期，请重新扫码");
+          const current = existingWxScan ? lookup(nextAccount.id) : null;
+          if (!latest || (existingWxScan && (!current || current.platform !== "wx" || current.username !== originalOwner
+            || current.credentialGeneration !== originalGeneration || !canAccessAccount(req, nextAccount.id)))) {
+            const error = new Error("微信扫码会话已过期、已保存或账号已变化，请重新扫码");
+            error.statusCode = 409;
+            throw error;
+          }
           Object.assign(nextAccount, {
             loginBuffer: latest.loginBuffer, refreshtoken: latest.refreshtoken, accesstoken: latest.accesstoken,
             wxCredentialExpiresAt: latest.wxCredentialExpiresAt, wxCredentialExpiresIn: latest.wxCredentialExpiresIn,
             wxRefreshTokenObservedAt: latest.wxRefreshTokenObservedAt, wxCredentialLastSuccessAt: latest.wxCredentialLastSuccessAt,
           });
         }
-        const saved = addOrUpdateAccount(nextAccount);
-        if (isUpdate && body.wxSessionId && typeof provider.invalidateAccountCredentialTasks === "function") {
+        if (isUpdate && currentUser && !isAdmin && !bridgeAccount?.existing && !existingWxScan
+            && !canAccessAccount(req, nextAccount.id)) {
+          const error = new Error("无权访问此账号");
+          error.statusCode = 403;
+          throw error;
+        }
+        const before = isUpdate ? lookup(nextAccount.id) : null;
+        const saved = addOrUpdateAccount(nextAccount, {
+          newAuthorization: wxScan,
+          invalidateHarvestLinkOnCodeChange: !wxScan && !bridgeAccount?.existing,
+        });
+        const after = isUpdate
+          ? saved.accounts.find(account => String(account.id) === String(nextAccount.id))
+          : saved.accounts.at(-1);
+        if (wxScan) {
+          // The store appends new accounts to this synchronous write result.
+          if (after?.id && after.platform === "wx" && after.username === scanOwner
+              && after.wxid === body.wxid && after.code === body.code && after.credentialGeneration) {
+            savedScan = {
+              id: String(after.id), wxid: after.wxid, code: after.code,
+              credentialGeneration: after.credentialGeneration,
+            };
+          }
+          wxLoginAdapter.consumePendingWxInfo(body.wxSessionId, body.wxid, scanUser);
+        }
+        if (before?.platform === "wx" && typeof provider.invalidateAccountCredentialTasks === "function") {
           // Fence old async completions before the credential lock is released.
-          provider.invalidateAccountCredentialTasks(nextAccount.id);
+          const rebound = after && (after.platform !== "wx" || after.wxid !== before.wxid || after.username !== before.username);
+          if (existingWxScan || rebound) provider.invalidateAccountCredentialTasks(nextAccount.id);
         }
         return saved;
       };
@@ -332,50 +495,55 @@ function registerAdminAccountRoutes({
       const data = isUpdate
         ? await wxLoginAdapter.withAccountCredentialLock(nextAccount.wxid || '', nextAccount.id, saveAccount)
         : saveAccount();
-      const clientVersionUpdated = syncGatewayClientVersion(gateway, store, updateRuntimeConfig);
-      if (body.wxSessionId && body.wxid && currentUser) {
-        const wxLoginAdapter = require("../services/wx-login-adapter");
-        wxLoginAdapter.consumePendingWxInfo(body.wxSessionId, body.wxid, currentUser.username);
-        // 新授权已被服务端接受：推进扫码代次（允许下一次失效重新提醒），
-        // 并作废该账号遗留的自助二维码（守望/图片能力/adapter 会话）。
+      const clientVersionUpdated = !!gateway && (nextAccount.platform || 'qq') === (store.getSystemConfig?.()?.platform || 'qq')
+        && syncGatewayClientVersion(gateway, store, updateRuntimeConfig);
+      const scanAccountId = savedScan?.id;
+      const currentScanAccount = () => {
+        if (!savedScan || req.currentUser?.username !== scanUser) return null;
+        const current = lookup(scanAccountId);
+        return current && current.platform === "wx" && current.username === scanOwner
+          && current.wxid === savedScan.wxid && current.code === savedScan.code
+          && current.credentialGeneration === savedScan.credentialGeneration
+          && canAccessAccount(req, scanAccountId) ? current : null;
+      };
+      const isCurrentScan = () => !!currentScanAccount();
+      let reminder;
+      let acceptedScanGeneration;
+      if (wxScan && isCurrentScan()) {
         try {
-          const reminder = require("../services/wx-login-reminder").getSharedWxLoginReminder();
-          const reminderAccountId = isUpdate
-            ? String(nextAccount.id)
-            : String((data.accounts.at(-1) || {}).id || "");
-          if (reminderAccountId) {
-            await reminder.noteAcceptedScan(reminderAccountId);
-          }
-        } catch { /* 提醒状态更新失败不阻断账号保存 */ }
+          reminder = require("../services/wx-login-reminder").getSharedWxLoginReminder();
+          acceptedScanGeneration = await reminder.noteAcceptedScan(scanAccountId, {
+            owner: scanOwner, wxid: savedScan.wxid, guard: isCurrentScan,
+          });
+        } catch { /* 提醒状态更新失败不阻断已保存的扫码 */ }
       }
-      if (provider.addAccountLog) {
-        const accountId = isUpdate
+      if (provider.addAccountLog && (!wxScan || isCurrentScan())) {
+        const accountId = wxScan ? (scanAccountId || "") : isUpdate
           ? String(nextAccount.id)
           : String((data.accounts.at(-1) || {}).id || "");
         const name = nextAccount.name || "";
-        provider.addAccountLog(
-          isUpdate ? "update" : "add",
-          (isUpdate ? "更新账号: " : "添加账号: ") + (name || accountId),
-          accountId,
-          name,
-        );
+        try {
+          provider.addAccountLog(
+            isUpdate ? "update" : "add",
+            (isUpdate ? "更新账号: " : "添加账号: ") + (name || accountId),
+            accountId,
+            name,
+          );
+        } catch (error) {
+          if (!wxScan) throw error;
+        }
       }
 
       let autoRefreshEnabled = false;
       let startQueued = false;
-      if (!isUpdate) {
+      let recoveryQueued = false;
+      let retryAvailable = false;
+      let statusCheckRequired = false;
+      let startupState;
+      let bridgeState = wasRunning ? 'saved_online' : 'saved_offline';
+      if (!isUpdate && !wxScan) {
         const created = data.accounts.at(-1);
         if (created) {
-          const isNativeWxScan = created.platform === "wx"
-            && created.loginType === "wx_qr"
-            && !!body.wxSessionId;
-          if (isNativeWxScan && typeof provider.saveAutoCodeRefresh === "function") {
-            await provider.saveAutoCodeRefresh(created.id, {
-              enabled: true,
-              intervalMinutes: 60,
-            });
-            autoRefreshEnabled = true;
-          }
           // 启动微信账号会包含凭证续期和 MMTLS 换 Code，不能阻塞新增账号响应。
           // 账号与刷新策略落盘后立即返回，启动任务在后台继续执行。
           startQueued = true;
@@ -390,37 +558,106 @@ function registerAdminAccountRoutes({
             }
           });
         }
-      } else if (wasRunning && !onlyRenaming) {
-        provider.restartAccount(nextAccount.id);
-        // 在线原生重扫：用刚保存的二维码 Code 立即重建一次连接（不追加
-        // 授权请求、不改 autoLogin），queued 表示正在用新授权重连。
-        if (body.wxSessionId && nextAccount.platform === "wx") startQueued = true;
-      } else if (!wasRunning && body.wxSessionId && nextAccount.platform === "wx") {
-        // A successful rescan of an offline account is a login request, not just a save.
-        if (typeof provider.saveAutoCodeRefresh === "function") {
-          await provider.saveAutoCodeRefresh(nextAccount.id, { enabled: true, intervalMinutes: 60 });
-          autoRefreshEnabled = true;
+      } else if (wxScan) {
+        const canStart = () => {
+          const current = currentScanAccount();
+          return !!current && current.autoLogin !== false;
+        };
+        const canStartSavedCode = () => canStart() && !provider.isAccountRunning?.(scanAccountId);
+        let startAttempt;
+        const canCheckpoint = () => canStart() && (existingWxScan
+          || !provider.isAccountRunning?.(scanAccountId) || startAttempt?.ownsWorker() === true);
+        const canRecover = existingWxScan ? canStart : canStartSavedCode;
+        const current = currentScanAccount();
+        if (!current) startupState = "superseded";
+        else if (current.autoLogin === false) startupState = "held_offline";
+        else {
+          try {
+            if (existingWxScan && provider.isAccountRunning?.(scanAccountId)) {
+              const restarted = await provider.restartAccount(scanAccountId, { isCurrent: canStart });
+              startQueued = restarted !== false;
+            } else if (canStartSavedCode()) {
+              if (typeof provider.saveAutoCodeRefresh === "function") {
+                await provider.saveAutoCodeRefresh(scanAccountId, { enabled: true, intervalMinutes: 60 });
+                autoRefreshEnabled = true;
+              }
+              if (canStartSavedCode()) {
+                // The panel already exchanged this confirmed scan for a fresh, one-use game code.
+                // Launch through the saved-code path instead of trying to refresh it a second time.
+                const started = await provider.startAccountFromSavedWxCode?.(
+                  scanAccountId, savedScan.code, savedScan.credentialGeneration,
+                  existingWxScan ? undefined : attempt => { startAttempt = attempt; },
+                );
+                startQueued = started === true;
+              }
+            }
+          } catch { /* 已保存的授权必须如实返回，不能当作保存失败重复消费 */ }
+          if (!startQueued && canStart() && startAttempt?.ownsWorker()) {
+            try { await startAttempt.confirmRecovery(canStart); }
+            catch { /* Unknown host state retains the registered attempt. */ }
+          }
+          if (!startQueued && acceptedScanGeneration && canCheckpoint()) {
+            try {
+              const checkpoint = await reminder.noteScanCodePending(scanAccountId, {
+                generation: acceptedScanGeneration,
+                owner: scanOwner,
+                wxid: savedScan.wxid,
+                stage: "start_pending",
+                error: "微信授权已保存，农场登录提交失败",
+                guard: canCheckpoint,
+              });
+              retryAvailable = Boolean(checkpoint) && canRecover();
+              if (retryAvailable) {
+                recoveryQueued = provider.scheduleRescanRecovery?.(scanAccountId, "start_refused") === true;
+              }
+            } catch { /* 恢复状态写入失败不改变授权已保存的事实 */ }
+          }
+          const latest = currentScanAccount();
+          startupState = !latest ? "superseded" : latest.autoLogin === false ? "held_offline" : startQueued ? "submitted" : "not_started";
+          startQueued = startupState === "submitted";
+          statusCheckRequired = startupState === "not_started" && startAttempt?.ownsWorker() === true;
+          if (startupState === "not_started" && canRecover()) {
+            try { provider.addAccountLog?.("start_failed", "新扫码授权已保存，账号启动未提交，请查看登录状态", scanAccountId, ""); }
+            catch { /* 页面仍需要明确的启动结果 */ }
+          }
         }
-        startQueued = true;
-        Promise.resolve().then(() => provider.startAccount(nextAccount.id)).catch(() => {
-          if (provider.addAccountLog) provider.addAccountLog("start_failed", "新扫码授权已保存，账号启动失败，请查看登录状态", nextAccount.id, "");
-        });
+      } else if (bridgeCodeChanged) {
+        const codeCurrent = () => {
+          const current = lookup(nextAccount.id);
+          return current?.autoLogin !== false && current?.code === body.code && current.platform === 'qq'
+            && String(current.qq || current.uin) === body.qq && current.username === currentUser.username;
+        };
+        if (codeCurrent()) {
+          const connection = await provider.recoverAccountConnection(nextAccount.id);
+          bridgeState = connection?.connected === true || connection?.state === 'restored' ? 'saved_online' : 'saved_offline';
+          if (connection?.state === 'offline' && connection.isCurrent() && codeCurrent()) {
+            startQueued = (await provider.restartAccount(nextAccount.id, {
+              isCurrent: () => connection.isLoginCurrent() && codeCurrent(),
+            })) !== false;
+            if (startQueued) bridgeState = 'reconnecting';
+          }
+        }
+      } else if (wasRunning && !onlyRenaming && !bridgeAccount) {
+        await provider.restartAccount(nextAccount.id);
       }
 
-      // 使用 provider 的脱敏结果，避免把微信滚动凭证返回浏览器。
       res.json({
         ok: true,
-        data: provider.getAccounts(),
-        startup: { queued: startQueued, autoRefreshEnabled },
+        data: accountView(req),
+        startup: { queued: startQueued, autoRefreshEnabled, ...(startupState && { state: startupState }),
+          ...(wxScan && !existingWxScan && startupState !== "superseded" && { accountId: scanAccountId }),
+          ...(statusCheckRequired && { statusCheckRequired }),
+          ...(retryAvailable && startupState === "not_started" && { retryAvailable: true, recoveryQueued }) },
+        ...(bridgeAccount ? { bridge: bridgeResponse(isUpdate ? bridgeState : 'created') } : {}),
         clientVersion: gateway ? gateway.clientVersion : "",
         clientVersionUpdated,
       });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error.message });
+      res.status(error.statusCode || 500).json({ ok: false, error: error.message });
     }
   });
 
-  app.delete("/api/accounts/:id", (req, res) => {
+  app.delete("/api/accounts/:id", async (req, res) => {
     try {
       const accountId =
         resolveAccountReference(req.params.id) || String(req.params.id || "");
@@ -430,8 +667,8 @@ function registerAdminAccountRoutes({
 
       const accounts = provider.getAccounts();
       const account = findAccountByRef(accounts.accounts || [], req.params.id);
-      provider.stopAccount(accountId);
-      const data = deleteAccount(accountId);
+      await provider.stopAccount(accountId);
+      deleteAccount(accountId);
       if (provider.addAccountLog) {
         provider.addAccountLog(
           "delete",
@@ -440,7 +677,7 @@ function registerAdminAccountRoutes({
           account ? account.name : "",
         );
       }
-      res.json({ ok: true, data });
+      res.json({ ok: true, data: accountView(req) });
     } catch (error) {
       res.status(500).json({ ok: false, error: error.message });
     }
@@ -448,28 +685,20 @@ function registerAdminAccountRoutes({
 
   app.get("/api/account-logs", (req, res) => {
     try {
+      if (!hasAccountSubject(req.currentUser)) {
+        return res.status(401).json({ ok: false, error: "未登录" });
+      }
       const limit = Number.parseInt(req.query.limit) || 100;
-      const currentUser = req.currentUser;
       const requestedAccountId = getAccountIdFromRequest(req);
-      let logs = provider.getAccountLogs ? provider.getAccountLogs(limit) : [];
-      if (!Array.isArray(logs)) logs = [];
-      if (requestedAccountId) {
-        if (!canAccessAccount(req, requestedAccountId)) {
-          return res.status(403).json({ ok: false, error: "无权访问此账号" });
-        }
-        logs = logs.filter((log) => {
-          const accountId = String(log.accountId || log.id || "");
-          return accountId === requestedAccountId;
-        });
+      if (requestedAccountId && !canAccessAccount(req, requestedAccountId)) {
+        return res.status(403).json({ ok: false, error: "无权访问此账号" });
       }
-      if (currentUser) {
-        const accessibleIds = getAccessibleAccountIdsFromRequest(req);
-        logs = logs.filter((log) => {
-          const accountId = log.accountId || log.id;
-          return accessibleIds.includes(accountId);
-        });
-      }
-      res.json(logs);
+      const accessibleIds = new Set(getAccessibleAccountIdsFromRequest(req).map(String));
+      const logs = provider.getAccountLogs?.(limit);
+      res.json(Array.isArray(logs) ? logs.filter(log => {
+        const id = logAccountId(log);
+        return id && accessibleIds.has(id) && (!requestedAccountId || id === requestedAccountId);
+      }) : []);
     } catch (error) {
       res.status(500).json({ ok: false, error: error.message });
     }
@@ -483,7 +712,7 @@ function registerAdminAccountRoutes({
         : resolveAccountReference(requestedAccountId)
       : getAccountIdFromRequest(req);
     const currentUser = req.currentUser;
-    if (!currentUser) {
+    if (!hasAccountSubject(currentUser)) {
       return res.status(401).json({ ok: false, error: "未登录" });
     }
     if (accountId && !canAccessAccount(req, accountId)) {
@@ -491,12 +720,12 @@ function registerAdminAccountRoutes({
     }
 
     if (!accountId) {
-      const accessibleIds = getAccessibleAccountIdsFromRequest(req);
+      const accessibleIds = new Set(getAccessibleAccountIdsFromRequest(req).map(String));
       const mergedLogs = [];
       const query = createLogQuery(req.query);
       for (const accessibleId of accessibleIds) {
         const logs = provider.getLogs(accessibleId, query);
-        if (Array.isArray(logs)) mergedLogs.push(...logs);
+        if (Array.isArray(logs)) mergedLogs.push(...logs.filter(log => accessibleIds.has(logAccountId(log))));
       }
       mergedLogs.sort((a, b) => (b.time || 0) - (a.time || 0));
       return res.json({ ok: true, data: mergedLogs.slice(0, query.limit) });
@@ -522,48 +751,21 @@ function registerAdminAccountRoutes({
       const data = provider.clearLogs(accountId);
       const io = getIo();
       if (io && provider && typeof provider.getLogs === "function") {
-        const accountLogs = provider.getLogs(accountId, { limit: 100 });
-        io.to(`account:${  accountId}`).emit("logs:snapshot", {
-          accountId,
-          logs: Array.isArray(accountLogs) ? accountLogs : [],
-        });
-        const historicalAccountLogs =
-          typeof provider.getAccountLogs === "function"
-            ? provider
-                .getAccountLogs(300)
-                .filter(
-                  (log) =>
-                    String(log.accountId || log.id || "") === String(accountId),
-                )
-            : [];
-        io.to(`account:${  accountId}`).emit("account-logs:snapshot", {
-          accountId,
-          logs: historicalAccountLogs,
-        });
-        const allLogs = provider.getLogs("", { limit: 100 });
-        io.to("account:all").emit("logs:snapshot", {
-          accountId: "all",
-          logs: Array.isArray(allLogs) ? allLogs : [],
-        });
-        const allHistoricalAccountLogs =
-          typeof provider.getAccountLogs === "function"
-            ? provider.getAccountLogs(300)
-            : [];
-        io.to("account:all").emit("account-logs:snapshot", {
-          accountId: "all",
-          logs: Array.isArray(allHistoricalAccountLogs)
-            ? allHistoricalAccountLogs
-            : [],
-        });
+        const emit = createLogSnapshotEmitter(snapshotOptions, { afterClear: true });
+        for (const socket of io.sockets.sockets.values()) {
+          if (socket.data.accountId === "" || socket.data.accountId === accountId) emit(socket);
+        }
       }
       res.json({ ok: true, data });
     } catch (error) {
       sendProviderError(res, error);
     }
   });
+  return socket => createLogSnapshotEmitter(snapshotOptions)(socket);
 }
 
 module.exports = {
+  registerHarvestLinkRoutes,
   parseOfficialGatewayUrl,
   registerAdminAccountRoutes,
   stripProtectedWxCredentials,

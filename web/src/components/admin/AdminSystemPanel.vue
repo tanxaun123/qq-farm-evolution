@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import type { CaptureConfig, LoginLinks, SystemConfig, WxConfig } from '@/composables/useAdminSystemConfig'
 import { ref, watch } from 'vue'
+import gameClientReference from '../../../../core/src/gameConfig/GameClientReference.json'
+import ProgramUpdateCard from '@/components/admin/ProgramUpdateCard.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
+import { useUserStore } from '@/stores/user'
 
 interface OptionItem {
   label: string
@@ -38,6 +41,7 @@ const localSystemConfig = defineModel<SystemConfig>('localSystemConfig', { requi
 const localWxConfig = defineModel<WxConfig>('localWxConfig', { required: true })
 const localCaptureConfig = defineModel<CaptureConfig>('localCaptureConfig', { required: true })
 const localLoginLinks = defineModel<LoginLinks>('localLoginLinks', { required: true })
+const userStore = useUserStore()
 const previewLogoFailed = ref(false)
 const logoFileInput = ref<HTMLInputElement | null>(null)
 
@@ -67,6 +71,8 @@ function handleLogoFileChange(event: Event) {
     <div class="rounded-2xl bg-gray-50 px-4 py-3 text-sm text-gray-600 dark:bg-gray-900/40 dark:text-gray-300">
       修改后会直接影响全局连接参数与微信登录行为，保存前建议再次核对目标环境。
     </div>
+
+    <ProgramUpdateCard v-if="userStore.isAdmin" :can-update="userStore.isAdmin" />
 
     <div class="space-y-4">
       <div class="border border-gray-200 rounded-lg bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
@@ -138,18 +144,6 @@ function handleLogoFileChange(event: Event) {
             placeholder="欢迎回来，开启智慧农耕之旅"
           />
           <BaseInput
-            v-model="localLoginLinks.registerSubtitle"
-            label="注册提示语"
-            type="text"
-            placeholder="创建账号，开启智慧农耕之旅"
-          />
-          <BaseInput
-            v-model="localLoginLinks.purchaseUrl"
-            label="购买链接"
-            type="text"
-            placeholder="https://... 或 /renewal"
-          />
-          <BaseInput
             v-model="localLoginLinks.qqGroupUrl"
             label="QQ群链接"
             type="text"
@@ -202,10 +196,10 @@ function handleLogoFileChange(event: Event) {
           </div>
           <div class="rounded-2xl bg-gray-50 px-4 py-3 text-sm text-gray-700 dark:bg-gray-900/40 dark:text-gray-200">
             <div class="text-xs text-gray-500 dark:text-gray-400">
-              默认版本
+              游戏资料参考版本
             </div>
             <div class="mt-1 font-semibold">
-              {{ defaultSystemConfig.clientVersion }}
+              <span :title="gameClientReference.source + ' @ ' + gameClientReference.commit">{{ gameClientReference.version }}</span>
             </div>
           </div>
         </div>
@@ -230,7 +224,7 @@ function handleLogoFileChange(event: Event) {
             v-model="localSystemConfig.clientVersion"
             label="客户端版本"
             type="text"
-            placeholder="1.13.0.5_20260723"
+            :placeholder="localSystemConfig.platform === 'wx' ? '1.18.0.7' : '1.17.0.4_20261117'"
             class="col-span-2"
           />
           <div class="flex flex-col gap-1.5">

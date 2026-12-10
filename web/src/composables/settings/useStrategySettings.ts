@@ -4,6 +4,7 @@ import { computed, onScopeDispose, ref, watch, watchEffect } from 'vue'
 import api from '@/api'
 import { useFarmStore } from '@/stores/farm'
 import { useSettingStore } from '@/stores/setting'
+import { defaultRequestPolicy } from '@/utils/request-policy'
 
 interface BagSeedItem {
   seedId: number
@@ -51,11 +52,14 @@ export function useStrategySettings({
     prioritize2x2Crops: false,
     bagSeedPriority: [] as number[],
     bagSeedKnownIds: [] as number[],
+    bagSeedSkip: [] as number[],
+    shopWhenBagSeedsSkipped: false,
     bagSeedFallbackStrategy: 'level',
     stealDelaySeconds: 0,
     plantOrderRandom: false,
     plantDelaySeconds: 0,
     intervals: { farmMin: 8, farmMax: 12, helpMin: 30, helpMax: 35, stealMin: 25, stealMax: 30 },
+    requestPolicy: defaultRequestPolicy(),
     friendQuietHours: { enabled: false, start: '23:00', end: '07:00', minSleepMinutes: 1, maxSleepMinutes: 120, wakeBeforeMinutes: 66, watchlistWakeBeforeMinutes: 122, pauseUntil: '', idleProtectionEnabled: false },
   })
 
@@ -396,10 +400,13 @@ export function useStrategySettings({
         prioritize2x2Crops: settings.value.prioritize2x2Crops === true,
         bagSeedPriority: settings.value.bagSeedPriority ?? [],
         bagSeedKnownIds: settings.value.bagSeedKnownIds ?? [],
+        bagSeedSkip: settings.value.bagSeedSkip ?? [],
+        shopWhenBagSeedsSkipped: settings.value.shopWhenBagSeedsSkipped ?? false,
         bagSeedFallbackStrategy: settings.value.bagSeedFallbackStrategy ?? 'level',
         stealDelaySeconds: settings.value.stealDelaySeconds ?? 0,
         plantOrderRandom: !!settings.value.plantOrderRandom,
         plantDelaySeconds: settings.value.plantDelaySeconds ?? 0,
+        requestPolicy: settings.value.requestPolicy,
         intervals: settings.value.intervals,
         friendQuietHours: settings.value.friendQuietHours,
       }))

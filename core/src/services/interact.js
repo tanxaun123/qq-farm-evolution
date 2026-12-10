@@ -1,3 +1,11 @@
+
+// Persistent-session async operation tracking.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  fetchInteractReply = require('./business-state').wrapBusinessFunction('services/interact.js:fetchInteractReply', fetchInteractReply);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getInteractRecords = require('./business-state').wrapBusinessFunction('services/interact.js:getInteractRecords', getInteractRecords);
+}
 /**
  * 访客互动记录服务 - 获取和解析好友互动记录
  *
@@ -10,6 +18,7 @@ const { getFruitName, getPlantByFruitId, getPlantByIdOrSeedId, getKnownPlantName
 const { sendMsgAsync } = require('../utils/network');
 const { types } = require('../utils/proto');
 const { logWarn, toNum, toTimeSec, sleep } = require('../utils/utils');
+const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 
 // ---- RPC 路由 ----
 
@@ -164,6 +173,11 @@ async function fetchInteractReply() {
     const { body } = await sendMsgAsync(service, method, request);
     return types.InteractRecordsReply.decode(body);
   } catch (err) {
+    const deferral = getGameRequestDeferral(err);
+    if (deferral) {
+      // Older Workers forward only the message to the management route.
+      throw Object.assign(new Error(deferral.message), { code: deferral.code });
+    }
     logWarn('好友', `访客记录读取失败，已停止且不尝试其他 RPC: ${err.message}`, {
       module: 'friend',
       event: 'interact_records',
@@ -206,7 +220,9 @@ async function getInteractRecords() {
       interactRecordsRetryAfter = 0;
       return normalized;
     } catch (err) {
-      interactRecordsRetryAfter = Date.now() + INTERACT_RECORDS_CACHE_MS;
+      if (!getGameRequestDeferral(err)) {
+        interactRecordsRetryAfter = Date.now() + INTERACT_RECORDS_CACHE_MS;
+      }
       throw err;
     }
   })();
@@ -223,3 +239,14 @@ module.exports = {
   INTERACT_RECORDS_CACHE_MS,
   getInteractRecords,
 };
+
+// Persistent-session data capsule. No handles, functions or in-flight work.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  const { registerDataState } = require('./business-state');
+  registerDataState('services/interact.js', () => ({ lastFetchInteractTime, interactRecordsCache, interactRecordsCacheAt, interactRecordsRetryAfter }), value => {
+      lastFetchInteractTime = value.lastFetchInteractTime;
+      interactRecordsCache = value.interactRecordsCache;
+      interactRecordsCacheAt = value.interactRecordsCacheAt;
+      interactRecordsRetryAfter = value.interactRecordsRetryAfter;
+  }, { idle: () => !interactRecordsInFlight, });
+}

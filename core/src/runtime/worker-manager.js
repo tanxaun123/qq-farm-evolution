@@ -1,3 +1,4 @@
+const { isTerminalConnectionError, LOGIN_INIT_FAILED } = require('./connection-errors');
 const { createScheduler } = require('../services/scheduler');
 
 // 萌宠业务错误元数据校验（2026-09-20 跨 Worker 丢失修复）：
@@ -6,15 +7,20 @@ const { createScheduler } = require('../services/scheduler');
 // WISH_SIGN_/HAPPY_SHARE_/SEASON_WISH_ 前缀的季节活动手动操作）；
 // 缺失、畸形、超长或非标量（含 JSON/structuredClone 往返后的旧式响应）
 // 一律按普通错误处理，堆栈、cause 与额外属性不透传。
-const PET_DIARY_ERROR_CODE_RE = /^(?:PET_DIARY|WISH_SIGN|HAPPY_SHARE|SEASON_WISH)_[A-Z0-9_]{1,48}$/;
+const PET_DIARY_ERROR_CODE_RE = /^(?:PET_DIARY|WISH_SIGN|HAPPY_SHARE|SEASON_WISH|FESTIVAL)_[A-Z0-9_]{1,48}$/;
 
 function normalizePetDiaryErrorMeta(meta) {
     if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
     if (meta.business !== true) return null;
     const code = meta.code;
     if (typeof code !== 'string' || !PET_DIARY_ERROR_CODE_RE.test(code)) return null;
-    return { business: true, code };
+    return { business: true, code, ...(['list', 'group', 'precondition', 'write'].includes(meta.stage) ? { stage: meta.stage } : {}) };
 }
+
+// 预算拒绝元数据还原（2026-10-30 奶茶 502 定位修复）：与萌宠业务码共用
+// errorMeta 字段但白名单互斥（governed 标记 vs business 标记），校验在
+// services/operation-error-meta.js 统一实现；畸形值不还原、维持普通 Error。
+const { applyOperationErrorMeta } = require('../services/operation-error-meta');
 
 /**
  * 创建 Worker 管理器
@@ -30,6 +36,7 @@ function createWorkerManager(deps) {
         workerScriptPath,
         workers,
         globalLogs,
+        appendRuntimeLog,
         log,
         addAccountLog,
         normalizeStatusForPanel,
@@ -59,8 +66,9 @@ function createWorkerManager(deps) {
     /** 结算某条 Worker 记录的全部挂起 RPC 并清其计时器（记录被替换/删除前必调） */
     function settleWorkerRequests(wrk) {
         if (!wrk || !wrk.requests || wrk.requests.size === 0) return;
-        for (const pending of wrk.requests.values()) {
+        for (const [id, pending] of wrk.requests) {
             if (pending.timerKey) scheduler.clear(pending.timerKey);
+            try { wrk.process?.cancelApi?.(id); } catch { }
             try { pending.reject(new Error('Worker exited')); } catch { }
         }
         wrk.requests.clear();
@@ -71,6 +79,174 @@ function createWorkerManager(deps) {
 
     /** 是否支持 Thread 模式（非 pkg 打包 + Worker 可用） */
     const threadMode = runtimeMode === 'thread' && !processRef.pkg && typeof WorkerThread === 'function';
+    const persistentMode = runtimeMode === 'persistent' && !processRef.pkg;
+    const dataDir = persistentMode ? require('../config/runtime-paths').getDataDir() : '';
+    const sourceRoot = persistentMode ? require('node:path').resolve(require('node:path').dirname(mainEntryPath), '..') : '';
+    const sessionStarts = new Map();
+    const businessRecoveries = new Map();
+    const businessRecoveryHistory = new Map();
+    const controlDiscoveryHistory = new Map();
+    let managerClosing = false;
+
+    function cancelBusinessRecovery(id) {
+        const job = businessRecoveries.get(String(id));
+        if (job) { job.cancelled = true; scheduler.clear(job.timerKey); businessRecoveries.delete(String(id)); }
+    }
+    // 探查型恢复只做有界确认：控制通道握手与 status 读取均以 5 秒为限，
+    // 不影响 proc.refreshSession 的 15 秒、正常 adopt/游戏 RPC 与握手默认值。
+    const SESSION_RECOVERY_PROBE_TIMEOUT_MS = 5000;
+    function queueBusinessRecovery(accountId, proc, reason = 'SESSION_EVENT_DELIVERY_FAILED') {
+        const id = String(accountId);
+        if (!persistentMode || managerClosing || (proc.businessInitialized === false && proc.recoverableAttach !== true)
+            || businessRecoveries.has(id)) return;
+        let record = workers[id]; const account = findAccount(id);
+        if (!record || record.process !== proc || record.stopping || !account || account.autoLogin === false
+            || record.credentialGeneration !== (account.credentialGeneration || '')
+            || record.sessionGeneration !== (account.sessionGeneration || '')) return;
+        const stamp = require('./session-registry').bindingIdentity(account);
+        const credentialGeneration = account.credentialGeneration || '';
+        let discovery = controlDiscoveryHistory.get(id);
+        if (!discovery || discovery.binding !== stamp || discovery.credentialGeneration !== credentialGeneration) {
+            discovery = { binding: stamp, credentialGeneration, times: [], warned: false };
+            controlDiscoveryHistory.set(id, discovery);
+        }
+        discovery.times = discovery.times.filter(at => Date.now() - at < 600000);
+        if (!discovery.times.length) discovery.warned = false;
+        const discoveryLimited = () => {
+            discovery.times = discovery.times.filter(at => Date.now() - at < 600000);
+            if (discovery.times.length < 3) return false;
+            if (!discovery.warned) {
+                discovery.warned = true;
+                log('系统', '常驻控制通道暂不可用，已暂停重复探查，保留后续恢复', {
+                    accountId: id, accountName: record.name, event: 'session_control_discovery_limited', reason,
+                });
+            }
+            return true;
+        };
+        if (discoveryLimited()) return;
+        let knownFaultEpoch = proc.businessFaultEpoch || '';
+        const job = { cancelled: false, tries: 0, probes: 0, failures: 0, timerKey: `session_business_recovery_${id}` };
+        businessRecoveries.set(id, job);
+        const accountIdentityCurrent = () => {
+            const current = findAccount(id);
+            return !managerClosing && !job.cancelled && current?.autoLogin !== false && current
+                && !record.stopping
+                && (current.credentialGeneration || '') === credentialGeneration
+                && require('./session-registry').bindingIdentity(current) === stamp;
+        };
+        const accountCurrent = () => accountIdentityCurrent() && (!workers[id] || workers[id] === record);
+        const owns = () => accountCurrent() && workers[id] === record && record.process === proc && !record.stopping;
+        const finish = () => { if (businessRecoveries.get(id) === job) businessRecoveries.delete(id); };
+        const schedule = delay => scheduler.setTimeoutTask(job.timerKey, delay, async () => {
+            if (!owns()) { finish(); return; }
+            // phase 只标记本次探查到达的阶段，供脱敏诊断使用；
+            // 不携带账号身份、原始 reason 或错误正文/堆栈。
+            let phase = 'refresh';
+            try {
+                let before; let controlReconnect = false;
+                try { before = await proc.refreshSession(); }
+                catch {
+                    if (!owns()) { finish(); return; }
+                    if (discoveryLimited()) { finish(); return; }
+                    discovery.times.push(Date.now());
+                    phase = 'discover';
+                    const found = await require('./session-registry').connectSession(dataDir, findAccount(id), {
+                        connectTimeoutMs: SESSION_RECOVERY_PROBE_TIMEOUT_MS,
+                        handshakeTimeoutMs: SESSION_RECOVERY_PROBE_TIMEOUT_MS,
+                    });
+                    if (!owns()) {
+                        try { found.client?.close(); } finally { finish(); }
+                        return;
+                    }
+                    if (found.state !== 'present') throw new Error('SESSION_CONTROL_UNAVAILABLE');
+                    phase = 'status';
+                    try { before = await found.client.call('status', {}, SESSION_RECOVERY_PROBE_TIMEOUT_MS); } finally { found.client.close(); }
+                    controlReconnect = true;
+                }
+                if (!owns()) { finish(); return; }
+                const facts = before.facts;
+                if (controlReconnect && facts?.host?.hostId && typeof facts.game?.connected === 'boolean') {
+                    // A verified status ends discovery failure; separate
+                    // business-fault probes retain their existing own budget.
+                    discovery.times = []; discovery.warned = false;
+                }
+                if (facts.game.connected !== true || facts.game.terminal === true) { finish(); return; }
+                const hostKey = `${facts.host.hostId}:${facts.host.starttime}`;
+                let history = businessRecoveryHistory.get(id);
+                if (!history || history.hostKey !== hostKey) history = { hostKey, times: [], warnedEpoch: '' };
+                const now = Date.now(); history.times = history.times.filter(at => now - at < 600000);
+                businessRecoveryHistory.set(id, history);
+                knownFaultEpoch ||= proc.businessFaultEpoch || '';
+                const locallyFailed = knownFaultEpoch === facts.business?.epoch;
+                if (facts.business?.ready === true && (!controlReconnect || locallyFailed)) {
+                    if (locallyFailed) {
+                        // The already resident legacy host learns a local fault
+                        // only on its next real event rejection. Do not invent a
+                        // game event or misreport its stale ready flag as health.
+                        if (++job.probes < 7) { schedule(5000); return; }
+                        if (history.pendingWarnedEpoch !== facts.business.epoch) {
+                            history.pendingWarnedEpoch = facts.business.epoch;
+                            log('系统', '业务已暂停，等待宿主事件确认后恢复；游戏连接保持在线', {
+                                accountId: id, accountName: record.name, event: 'session_business_recovery_pending', reason,
+                            });
+                        }
+                    }
+                    finish(); return;
+                }
+                if (history.times.length >= 3) {
+                    if (history.warnedEpoch !== facts.business.epoch) {
+                        history.warnedEpoch = facts.business.epoch;
+                        log('系统', '业务会话连续恢复失败，保留连接等待后续恢复', {
+                            accountId: id, accountName: record.name, event: 'session_business_recovery_limited', reason,
+                        });
+                    }
+                    finish(); return;
+                }
+                history.times.push(now);
+                job.tries++;
+                log('系统', '正在恢复异常业务会话，保留原游戏连接', {
+                    accountId: id, accountName: record.name, event: 'session_business_recovering', reason, attempt: job.tries,
+                });
+                phase = 'adopt';
+                const result = await tryAdoptAccountSession(id, { connectedOnly: true, isCurrent: accountCurrent,
+                    onRecordReplaced: (previous, replacement) => {
+                        // Only this recovery's own adopt-only replacement may
+                        // transfer ownership; an independent start cancels it.
+                        if (previous === record && accountIdentityCurrent() && workers[id] === replacement) {
+                            replacement.process.businessFaultEpoch = knownFaultEpoch;
+                            record = replacement; proc = replacement.process;
+                        }
+                    } });
+                if (!accountIdentityCurrent()) { finish(); return; }
+                const next = result.facts;
+                if (result.state !== 'adopted' || next?.business?.ready !== true || next.game.connected !== true
+                    || next.host.hostId !== facts.host.hostId || next.host.starttime !== facts.host.starttime
+                    || next.game.connectionEpoch !== facts.game.connectionEpoch
+                    || next.game.loginEpoch !== facts.game.loginEpoch || next.game.firstLoginReadyAt !== facts.game.firstLoginReadyAt
+                    || (!controlReconnect && next.business.epoch === facts.business.epoch)) throw new Error('SESSION_BUSINESS_RECOVERY_UNCONFIRMED');
+                log('系统', '业务会话已恢复，原游戏连接保持在线', {
+                    accountId: id, accountName: record.name, event: 'session_business_recovered', reason,
+                });
+                controlDiscoveryHistory.delete(id);
+                finish();
+            } catch {
+                job.failures++;
+                // 有界脱敏诊断：仅阶段/次数/是否耗尽，日志中不出现账号
+                // 身份与原始 reason 或错误正文/堆栈；重试预算保持不变。
+                if (owns()) {
+                    try {
+                        log('系统', '常驻会话控制探查失败，保留原连接等待既有恢复预算', {
+                            event: 'session_control_recovery_failed', phase, attempt: job.failures,
+                            exhausted: job.failures >= 3 || job.tries >= 3,
+                        });
+                    } catch { /* 诊断写入失败不能打断退避或留下未清理的恢复 job。 */ }
+                }
+                if (owns() && job.failures < 3 && job.tries < 3) schedule(job.failures > 1 ? 5000 : 1000);
+                else finish();
+            }
+        });
+        schedule(0);
+    }
 
     function cleanText(value) {
         return String(value || '').trim();
@@ -175,7 +351,12 @@ function createWorkerManager(deps) {
     /**
      * 根据运行模式创建 Worker
      */
-    function createWorker(account) {
+    function createWorker(account, startOptions = {}) {
+        if (persistentMode) return require('./session-worker-proxy').createSessionWorkerProxy({
+            dataDir, account, sourceRoot, adoptOnly: startOptions.adoptOnly === true,
+            logDir: processRef.env.FARM_SESSION_LOG_DIR,
+            onLifecycle: event => handleSessionLifecycle(account.id, event),
+        });
         if (threadMode) return createThreadWorker(account);
         return createForkWorker(account);
     }
@@ -183,13 +364,13 @@ function createWorkerManager(deps) {
     /**
      * 启动账号 Worker
      */
-    function startWorker(account) {
+    function startWorker(account, startOptions = {}) {
         if (!account || !account.id) return false;
         // 全程使用 canonical latest：restartWorker 闭包捕获的是排队重启时的
         // 快照，两轮扫码并发时旧快照会把上一轮 Code/身份元数据发给新 Worker。
         // 持久层没有该账号时保留传入快照兜底（等价于旧行为）。
         const data = typeof getAccounts === 'function' ? getAccounts() : {};
-        const latest = (Array.isArray(data.accounts) ? data.accounts : [])
+        let latest = (Array.isArray(data.accounts) ? data.accounts : [])
             .find(item => String(item.id) === String(account.id)) || account;
         if (latest.autoLogin === false) {
             log('系统', `账号 ${latest.name || account.id} 已设为不登录，跳过启动`, {
@@ -199,15 +380,19 @@ function createWorkerManager(deps) {
             return false;
         }
         if (workers[latest.id]) return false;
+        latest = deps.store?.ensureAccountSessionMetadata?.(latest.id) || latest;
 
-        log('系统', `正在启动账号: ${  latest.name}`, {
+        const startNotice = persistentMode
+            ? (startOptions.adoptOnly === true ? '正在接管已有农场连接' : '正在初始化常驻账号管理')
+            : '正在启动账号';
+        log('系统', `${startNotice}: ${latest.name}`, {
             accountId: String(latest.id),
             accountName: latest.name
         });
 
         let proc = null;
         try {
-            proc = createWorker(latest);
+            proc = createWorker(latest, startOptions);
         } catch (err) {
             const errorMsg = err && err.message ? err.message : String(err || 'unknown error');
             log('错误', `账号 ${  latest.name  } 启动失败: ${  errorMsg}`, {
@@ -220,7 +405,7 @@ function createWorkerManager(deps) {
         }
 
         // 注册 Worker 记录
-        workers[latest.id] = {
+        const worker = workers[latest.id] = {
             process: proc,
             status: null,
             logs: [],
@@ -229,6 +414,8 @@ function createWorkerManager(deps) {
             name: latest.name,
             username: latest.username || '',
             platform: latest.platform || 'qq',
+            credentialGeneration: latest.credentialGeneration || '',
+            sessionGeneration: latest.sessionGeneration || '',
             gid: latest.gid || '',
             openId: latest.openId || latest.open_id || '',
             qq: latest.qq || latest.uin || '',
@@ -240,30 +427,42 @@ function createWorkerManager(deps) {
             offlineReminderTriggered: false,
             autoDeleteTriggered: false,
             wsError: null,
+            sessionFacts: null,
             lastPongAt: Date.now()
         };
-
-        // 发送启动配置（同上：用 latest 的 Code/平台，不用旧快照）
-        proc.send({
-            type: 'start',
-            config: { code: latest.code, platform: latest.platform }
-        });
-
-        // 发送配置快照
-        proc.send({
-            type: 'config_sync',
-            config: buildConfigSnapshotForAccount(latest.id)
-        });
 
         // 监听 Worker 消息：旧进程迟到消息不得作用于已换代的 Worker 记录
         proc.on('message', (msg) => {
             const current = workers[latest.id];
             if (!current || current.process !== proc) return;
+            current.sessionFacts = proc.controlConnected === false ? null : proc.sessionFacts || null;
             handleWorkerMessage(latest.id, msg);
+        });
+
+        if (proc.persistentSession) proc.on('session_unknown', () => {
+            const current = workers[latest.id];
+            if (current?.process !== proc) return;
+            current.sessionFacts = null;
+            current.status = { ...(current.status || {}), connection: { connected: undefined, state: 'unknown' } };
+            queueBusinessRecovery(latest.id, proc, 'SESSION_CONTROL_UNAVAILABLE');
         });
 
         // 监听 Worker 错误
         proc.on('error', (err) => {
+            if (proc.persistentSession) {
+                const current = workers[latest.id];
+                if (!current || current.process !== proc || current.stopping) return;
+                const reason = typeof err?.code === 'string' && /^SESSION_[A-Z_]{1,64}$/.test(err.code) ? err.code : 'SESSION_CONTROL_FAILED';
+                const phase = err?.phase === 'attach' ? 'attach' : err?.phase === 'event_delivery' ? 'event_delivery' : 'control';
+                log('错误', `${phase === 'attach' ? '常驻业务接管失败' : '常驻业务运行异常'}: ${reason}`, {
+                    accountId: String(latest.id), accountName: latest.name, event: 'session_business_error', reason, phase,
+                });
+                // An initial management attach can also fail on an existing
+                // live host. Recovery still verifies it with connectSession;
+                // it never retries ensureSession or consumes a fresh Code.
+                if (phase !== 'attach' || proc.recoverableAttach === true) queueBusinessRecovery(latest.id, proc, reason);
+                return;
+            }
             log('系统', `账号 ${  latest.name  } 子进程启动失败: ${
                 err && err.message ? err.message : err}`, {
                 accountId: String(latest.id),
@@ -282,7 +481,7 @@ function createWorkerManager(deps) {
                 }, signal=${  signal || 'none'  })`, {
                 accountId: String(latest.id),
                 accountName: displayName,
-                runtimeMode: threadMode ? 'thread' : 'fork'
+                runtimeMode: persistentMode ? 'persistent' : threadMode ? 'thread' : 'fork'
             });
 
             // force_kill/restart_fallback 按账号命名：只有本代次还持有
@@ -303,10 +502,40 @@ function createWorkerManager(deps) {
             }
         });
 
+        startOptions.onWorkerRegistered?.(worker);
+        try {
+            proc.send({ type: 'start', config: { code: latest.code, platform: latest.platform } });
+            proc.send({ type: 'config_sync', config: buildConfigSnapshotForAccount(latest.id) });
+        } catch (error) {
+            if (!startOptions.onWorkerRegistered) throw error;
+            if (proc.persistentSession || workers[latest.id] !== worker || worker.stopping) return false;
+            // The scan owns this child. Wait for its actual exit before recovery can start another.
+            worker.stopping = true;
+            return new Promise(resolve => {
+                const finish = () => {
+                    clearTimeout(timer);
+                    proc.removeListener('exit', finish);
+                    resolve(false);
+                };
+                const timer = setTimeout(finish, 1000);
+                proc.once('exit', finish);
+                try {
+                    const terminated = proc.kill();
+                    if (terminated === false) finish();
+                    else if (terminated?.then) Promise.resolve(terminated).catch(finish);
+                } catch { finish(); }
+            });
+        }
+
         // 每次启动/重启后重新武装微信凭据保活。stopWorker 会清理旧任务，
         // 因此必须由新 Worker 生命周期重新建立，避免重启一次后保活永久消失。
         if (typeof scheduleAccountRefresh === 'function') scheduleAccountRefresh(latest.id);
 
+        if (persistentMode) return proc.ready.then(() => {
+            if (workers[latest.id]?.process === proc && proc.sessionFacts?.game?.connected === true
+                && proc.sessionFacts?.business?.ready === true && !proc.businessFaultEpoch) controlDiscoveryHistory.delete(String(latest.id));
+            return true;
+        }, () => false);
         return true;
     }
 
@@ -314,6 +543,10 @@ function createWorkerManager(deps) {
      * 停止账号 Worker
      */
     function stopWorker(accountId) {
+        cancelBusinessRecovery(accountId);
+        businessRecoveryHistory.delete(String(accountId));
+        controlDiscoveryHistory.delete(String(accountId));
+        if (persistentMode) return stopPersistentSession(accountId);
         const wrk = workers[accountId];
         if (!wrk) return;
 
@@ -346,9 +579,14 @@ function createWorkerManager(deps) {
     /**
      * 重启账号 Worker
      */
-    function restartWorker(account) {
-        if (!account) return;
+    function restartWorker(account, { isCurrent = () => true } = {}) {
+        if (!account || !isCurrent()) return false;
         const accountId = account.id;
+        if (persistentMode) return (async () => {
+            await stopPersistentSession(accountId);
+            const latest = findAccount(accountId);
+            return latest && isCurrent() ? await startWorker(latest) : false;
+        })();
         const wrk = workers[accountId];
 
         // 如果未运行，直接启动
@@ -360,6 +598,7 @@ function createWorkerManager(deps) {
         const doRestart = () => {
             if (restarted) return;
             restarted = true;
+            if (!isCurrent()) return false;
             const current = workers[accountId];
             // 只有当前记录仍是本代次（或已无记录）时才清 restart_fallback，
             // 避免另一个旧重启回调取消新代次已挂的同名定时器
@@ -375,6 +614,7 @@ function createWorkerManager(deps) {
         };
 
         const forceKill = () => {
+            if (!isCurrent()) return false;
             const current = workers[accountId];
             if (!current || current.process !== targetProc) return false;
             try { current.process.kill(); } catch { }
@@ -408,9 +648,22 @@ function createWorkerManager(deps) {
         const wrk = workers[accountId];
         if (!wrk) return;
 
+        if (msg.type === 'linked_planting_reminder') {
+            require('../services/linked-planting-reminder').relayPlantingReminder(String(accountId), msg, workers);
+            return;
+        }
+        if (msg.type === 'linked_harvest_ready' || msg.type === 'linked_harvest_actor') {
+            try { require('../services/linked-harvest').relayLinkedHarvest(String(accountId), msg, workers); }
+            catch { /* A missing binding or stopping worker leaves the small account waiting. */ }
+            return;
+        }
         if (msg.type === 'status_sync') {
             // 状态同步
             wrk.status = normalizeStatusForPanel(msg.data, accountId, wrk.name);
+            if (wrk.process?.persistentSession) wrk.status.sessionUpgrade = {
+                requiresRescan: wrk.process.sessionFacts?.game?.requestPolicy?.supported !== true,
+                requestPolicy: wrk.process.sessionFacts?.game?.requestPolicy || null,
+            };
             if (typeof onStatusSync === 'function') {
                 onStatusSync(accountId, wrk.status, wrk.name);
             }
@@ -426,7 +679,7 @@ function createWorkerManager(deps) {
                         wrk.nick = nick;
                         addOrUpdateAccount({ id: accountId, nick });
                         if (oldNick !== nick) {
-                            log('系统', `已同步账号昵称: ${  oldNick || 'None'  } -> ${  nick}`, {
+                            log('系统', oldNick ? `账号昵称已更新: ${oldNick} -> ${nick}` : `已读取账号昵称: ${nick}`, {
                                 accountId, accountName: wrk.name
                             });
                         }
@@ -441,7 +694,7 @@ function createWorkerManager(deps) {
                 wrk.offlineReminderTriggered = false;
                 wrk.autoDeleteTriggered = false;
                 wrk.wsError = null;
-            } else if (!wrk.stopping) {
+            } else if (!wrk.stopping && (!wrk.process.persistentSession || msg.data?.connection?.connected === false)) {
                 const now = Date.now();
                 if (!wrk.disconnectedSince) wrk.disconnectedSince = now;
 
@@ -483,7 +736,7 @@ function createWorkerManager(deps) {
                     addAccountLog('offline_delete',
                         `账号 ${  wrk.name  } 持续离线 ${  offlineMinutes  } 分钟，已自动删除`,
                         accountId, wrk.name, { reason: 'offline_timeout', offlineMs: offlineDuration });
-                    stopWorker(accountId);
+                    stopWorkerForRecovery(accountId);
                     try {
                         if (typeof deleteAccount === 'function') deleteAccount(accountId);
                     } catch (err) {
@@ -506,12 +759,24 @@ function createWorkerManager(deps) {
             wrk.logs.push(entry);
             if (wrk.logs.length > 1000) wrk.logs.shift();
 
-            globalLogs.push(entry);
-            if (globalLogs.length > 2000) globalLogs.shift();
+            if (typeof appendRuntimeLog === 'function') appendRuntimeLog(entry);
+            else {
+                globalLogs.push(entry);
+                if (globalLogs.length > 2000) globalLogs.shift();
+            }
 
             if (typeof onWorkerLog === 'function') {
                 onWorkerLog(entry, accountId, wrk.name);
             }
+        } else if (msg.type === 'session_business_diagnostic') {
+            const detail = msg.data || {};
+            if (!wrk.process.persistentSession || detail.businessEpoch !== wrk.process.sessionFacts?.business?.epoch) return;
+            const reason = /^SESSION_[A-Z_]{1,64}$/.test(detail.reason || '') ? detail.reason : 'SESSION_EVENT_DELIVERY_FAILED';
+            log('系统', `常驻业务控制链异常: ${reason}`, { accountId: String(accountId), accountName: wrk.name,
+                event: 'session_business_diagnostic', reason, phase: ['sync_channel', 'game_reply'].includes(detail.phase) ? detail.phase : 'event_delivery',
+                operation: ['facts', 'query', 'command', 'request'].includes(detail.operation) ? detail.operation : '',
+                method: /^[a-z.]{0,96}$/i.test(detail.method || '') ? detail.method || '' : '' });
+            queueBusinessRecovery(accountId, wrk.process, reason);
         } else if (msg.type === 'error') {
             log('错误', `账号[${  accountId  }]进程报错: ${  msg.error}`, {
                 accountId: String(accountId),
@@ -523,6 +788,11 @@ function createWorkerManager(deps) {
             const message = msg.message || '';
             wrk.wsError = { code, message, at: Date.now() };
 
+            if (code === LOGIN_INIT_FAILED) {
+                addAccountLog('login_init_failed', '登录会话初始化失败，账号已停止', accountId, wrk.name);
+                stopWorkerForRecovery(accountId);
+                return;
+            }
             // Code 400 = 登录失效
             if (code === 400) {
                 addAccountLog('ws_400', `账号 ${  wrk.name  } 登录失效，请更新 Code`,
@@ -543,7 +813,13 @@ function createWorkerManager(deps) {
         } else if (msg.type === 'account_kicked') {
             // 被踢下线
             const reason = msg.reason || '未知';
-            const sessionMs = wrk.startedAt ? Date.now() - wrk.startedAt : 0;
+            if (require('./client-runtime-version').isVersionKickout(msg.code, reason)) {
+                addAccountLog('client_update_required', '客户端版本过低，已停止账号，请更新后再启动', accountId, wrk.name);
+                stopWorkerForRecovery(accountId);
+                return;
+            }
+            const actualStart = wrk.sessionFacts?.game?.firstLoginReadyAt || wrk.startedAt;
+            const sessionMs = actualStart ? Date.now() - actualStart : 0;
             log('系统', `账号 ${  wrk.name  } 被踢下线，已自动停止账号`, {
                 accountId: String(accountId),
                 accountName: wrk.name
@@ -557,9 +833,9 @@ function createWorkerManager(deps) {
             });
             addAccountLog('kickout_stop',
                 `账号 ${  wrk.name  } 被踢下线，已自动停止`,
-                accountId, wrk.name, { reason });
+                accountId, wrk.name, { reason, sessionEvidence: msg.sessionEvidence });
 
-            stopWorker(accountId);
+            stopWorkerForRecovery(accountId);
             const scheduledTakeover = typeof scheduleKickoutRelogin === 'function'
                 && scheduleKickoutRelogin(accountId, `kickout:${reason}`, sessionMs);
             if (!scheduledTakeover && typeof scheduleAutoRelogin === 'function') {
@@ -582,14 +858,14 @@ function createWorkerManager(deps) {
                 `账号 ${  wrk.name  } 连接多次重试失败，已自动停止`,
                 accountId, wrk.name, { reason });
 
-            stopWorker(accountId);
+            stopWorkerForRecovery(accountId);
             if (typeof scheduleAutoRelogin === 'function') {
                 scheduleAutoRelogin(accountId, `ws_reconnect_failed:${reason}`);
             }
         } else if (msg.type === 'client_version_update') {
             const clientVersion = cleanText(msg.clientVersion);
             if (clientVersion && typeof updateSystemClientVersion === 'function') {
-                const changed = updateSystemClientVersion(clientVersion);
+                const changed = updateSystemClientVersion(clientVersion, findAccount(accountId)?.platform);
                 if (changed) {
                     log('系统', `已根据服务端 WebSocket 回包更新游戏版本: ${clientVersion}`, {
                         accountId: String(accountId), accountName: wrk.name
@@ -653,11 +929,17 @@ function createWorkerManager(deps) {
                 if (error) {
                     const err = new Error(error);
                     // 萌宠业务错误元数据还原：校验通过才恢复 business 标记与
-                    // 固定 code；旧式仅含 error 字符串的响应仍是普通 Error
+                    // 固定 code；旧式仅含 error 字符串的响应仍是普通 Error。
+                    // 否则尝试严格预算拒绝元数据还原（governed 原因 + 有限
+                    // stage），供路由层区分 429 与普通 502。
                     const meta = normalizePetDiaryErrorMeta(msg.errorMeta);
                     if (meta) {
                         err.business = true;
                         err.code = meta.code;
+                        if (meta.stage) err.milkTeaStage = meta.stage;
+                    }
+                    else {
+                        applyOperationErrorMeta(err, msg.errorMeta);
                     }
                     pending.reject(err);
                 } else {
@@ -696,16 +978,203 @@ function createWorkerManager(deps) {
         return (data.accounts || []).find(account => String(account.id) === String(accountId));
     }
 
+    async function handleSessionLifecycle(accountId, event) {
+        const account = findAccount(accountId);
+        if (event.kind === 'gap') {
+            addAccountLog('session_event_gap', '连接事件记录存在缺口，已读取当前实际状态', accountId, account?.name || '');
+            return;
+        }
+        if (!account || event.accountId !== String(accountId)
+            || event.binding !== require('./session-registry').bindingIdentity(account)
+            || event.credentialGeneration !== account.credentialGeneration) return;
+        const wrk = workers[accountId];
+        if (typeof deps.onSessionLifecycle === 'function') await deps.onSessionLifecycle(accountId, event, wrk);
+        const latest = findAccount(accountId);
+        if (!latest || event.binding !== require('./session-registry').bindingIdentity(latest)
+            || event.credentialGeneration !== latest.credentialGeneration) return;
+        const current = workers[accountId];
+        if (current && (current.sessionFacts?.host?.hostId !== event.hostId
+            || current.sessionFacts?.game?.connectionEpoch !== event.connectionEpoch)) return;
+        if (event.kind === 'kickout' || event.kind === 'reconnect_failed' || (event.kind === 'ws_error' && isTerminalConnectionError(event.code))) {
+            const message = event.kind === 'kickout' ? { type: 'account_kicked', code: event.code, reason: event.reason || '未知' }
+                : event.kind === 'ws_error' ? { type: 'ws_error', code: event.code, message: '' }
+                    : { type: 'ws_reconnect_failed', reason: '网络连接多次重试失败' };
+            message.sessionEvidence = event;
+            if (current) handleWorkerMessage(accountId, message);
+            else if (event.kind === 'ws_error' && event.code === LOGIN_INIT_FAILED) {
+                stopAccountRefresh?.(accountId);
+                addAccountLog('login_init_failed', '登录会话初始化失败，账号已停止', accountId, account.name);
+            } else if (event.kind === 'kickout' || event.kind === 'reconnect_failed') {
+                if (event.kind === 'kickout' && require('./client-runtime-version').isVersionKickout(event.code, event.reason)) {
+                    stopAccountRefresh?.(accountId);
+                    addAccountLog('client_update_required', '客户端版本过低，请更新后再启动', accountId, account.name);
+                    return;
+                }
+                const reason = event.kind === 'kickout' ? `kickout:${  event.reason || '未知'}` : 'ws_reconnect_failed:replayed';
+                addAccountLog(event.kind === 'kickout' ? 'kickout_stop' : 'ws_reconnect_failed',
+                    '已恢复管理停机期间的真实连接事件', accountId, account.name, { reason: event.reason, sessionEvidence: event });
+                const sessionMs = Math.max(0, event.observedAt - (event.firstLoginReadyAt || event.loginReadyAt || event.observedAt));
+                const scheduled = event.kind === 'kickout' && typeof scheduleKickoutRelogin === 'function'
+                    && scheduleKickoutRelogin(accountId, reason, sessionMs);
+                if (!scheduled) scheduleAutoRelogin?.(accountId, reason);
+            }
+        }
+    }
+
+    function stopWorkerForRecovery(accountId) {
+        const result = stopWorker(accountId);
+        if (result && typeof result.catch === 'function') result.catch(() => {
+            log('错误', '连接停止确认未完成，账号发送权限已撤销', { accountId: String(accountId) });
+        });
+    }
+
+    async function stopPersistentSession(accountId) {
+        cancelBusinessRecovery(accountId);
+        businessRecoveryHistory.delete(String(accountId));
+        controlDiscoveryHistory.delete(String(accountId));
+        const account = findAccount(accountId); const wrk = workers[accountId];
+        if (wrk) wrk.stopping = true;
+        stopAccountRefresh?.(accountId);
+        // Revoke the canonical fence synchronously, even without a proxy record.
+        if (account) deps.store.addOrUpdateAccount({ id: accountId }, { revokeSession: true });
+        try {
+            if (wrk?.process?.persistentSession) {
+                try {
+                    await wrk.process.kill();
+                } catch (error) {
+                    if (!account) throw error;
+                    // A terminal host may have exited before its proxy observed the exit.
+                    // Allow a restart only after the registry and lock confirm it is gone.
+                    const registry = require('./session-registry');
+                    const found = registry.descriptorFor(dataDir, account);
+                    const hostGone = found.state === 'absent' || (found.state === 'stale'
+                        && !registry.processIsLive(found.descriptor?.pid, found.descriptor?.starttime));
+                    if (!hostGone || registry.lockIsHeld(found.paths.lock)) throw error;
+                }
+            }
+            else if (account) {
+                const found = await require('./session-registry').connectSession(dataDir, account);
+                if (found.state === 'present') {
+                    try { await found.client.call('revoke'); } finally { found.client.close(); }
+                } else if (found.state === 'unknown' || (found.state === 'stale'
+                    && require('./session-registry').processIsLive(found.descriptor?.pid, found.descriptor?.starttime)))
+                    throw new Error('Existing account session could not be verified for stop');
+            }
+        } finally {
+            if (wrk) { settleWorkerRequests(wrk); if (workers[accountId] === wrk) delete workers[accountId]; }
+        }
+        return true;
+    }
+
+    async function tryAdoptAccountSession(accountOrId, options = {}) {
+        if (!persistentMode) return { state: 'absent' };
+        const id = String(typeof accountOrId === 'object' ? accountOrId.id : accountOrId);
+        if (sessionStarts.has(id)) return sessionStarts.get(id);
+        const task = (async () => {
+            let account = findAccount(id);
+            if (!account || account.autoLogin === false) return { state: 'disabled' };
+            if (options.isCurrent && !options.isCurrent()) return { state: 'cancelled' };
+            account = deps.store.ensureAccountSessionMetadata(id) || account;
+            const existing = workers[id];
+            if (existing?.process?.persistentSession) {
+                const sessionProcess = existing.process;
+                const ownsExisting = () => workers[id] === existing && existing.process === sessionProcess
+                    && !existing.stopping && (!options.isCurrent || options.isCurrent());
+                let verified;
+                try { await sessionProcess.ready;
+                    if (!ownsExisting()) return { state: 'cancelled' };
+                    let actual = await sessionProcess.refreshSession(); verified = actual;
+                    if (!ownsExisting()) return { state: 'cancelled' };
+                    if (options.connectedOnly && (actual.facts.game.connected !== true || actual.facts.game.terminal === true)) return { state: 'offline', facts: actual.facts };
+                    if (actual.facts.game.terminal === true) { await stopPersistentSession(id); return { state: 'absent', recoveredOffline: true }; }
+                    if (actual.facts.business?.ready !== true) actual = await sessionProcess.reloadBusiness();
+                    if (!ownsExisting()) return { state: 'cancelled' };
+                    existing.sessionFacts = actual.facts;
+                    return { state: 'adopted', facts: actual.facts };
+                } catch {
+                    if (!ownsExisting()) return { state: 'cancelled' };
+                    // A failed business replacement is not a broken manager
+                    // socket. Retain the verified record for a bounded retry.
+                    if (verified?.facts.game.connected === true && verified.facts.game.terminal !== true)
+                        return { state: 'unhealthy', facts: verified.facts };
+                    // Retain ownership until a live host can be verified. A
+                    // temporary control failure must remain eligible for retry.
+                }
+            }
+            await require('./session-worker-proxy').replayLifecycle({ dataDir, account, onLifecycle: event => handleSessionLifecycle(id, event) });
+            const found = await require('./session-registry').connectSession(dataDir, account);
+            if (found.state === 'absent' || (found.state === 'stale'
+                && !require('./session-registry').processIsLive(found.descriptor?.pid, found.descriptor?.starttime))) {
+                const registry = require('./session-registry');
+                if (registry.lockIsHeld((found.paths || registry.pathsFor(dataDir, id)).lock)) return { state: 'unknown' };
+                const unavailable = existing?.process?.attachFailed === true
+                    || (existing?.process?.businessInitialized === true && existing.process.controlConnected === false);
+                if (unavailable && workers[id] === existing && !existing.stopping) {
+                    const binding = registry.bindingIdentity(account); const generation = account.credentialGeneration || '';
+                    await existing.process.detach().catch(() => {});
+                    const latest = findAccount(id);
+                    if (!latest || latest.autoLogin === false || registry.bindingIdentity(latest) !== binding
+                        || (latest.credentialGeneration || '') !== generation || (options.isCurrent && !options.isCurrent())) return { state: 'cancelled' };
+                    if (workers[id] === existing && !existing.stopping) {
+                        settleWorkerRequests(existing); delete workers[id];
+                    }
+                }
+                return { state: 'absent' };
+            }
+            if (found.state !== 'present') return { state: 'unknown' };
+            let actual;
+            try { actual = await found.client.call('status'); } finally { found.client.close(); }
+            if (options.isCurrent && !options.isCurrent()) return { state: 'cancelled' };
+            if (options.connectedOnly && (actual.facts.game.connected !== true || actual.facts.game.terminal === true)) return { state: 'offline', facts: actual.facts };
+            if (actual.facts.game.terminal === true) {
+                await stopPersistentSession(id); return { state: 'absent', recoveredOffline: true };
+            }
+            if (existing) {
+                if (workers[id] !== existing) return { state: 'cancelled' };
+                settleWorkerRequests(existing);
+                await existing.process.detach().catch(() => {});
+                if (options.isCurrent && !options.isCurrent()) return { state: 'cancelled' };
+                if (workers[id] !== existing) return { state: 'cancelled' };
+                delete workers[id];
+            }
+            const starting = startWorker(account, { adoptOnly: true });
+            const replacement = workers[id];
+            if (replacement && replacement !== existing) options.onRecordReplaced?.(existing, replacement);
+            const started = await starting;
+            return started ? { state: 'adopted', facts: workers[id]?.process?.sessionFacts } : { state: 'unknown' };
+        })();
+        sessionStarts.set(id, task);
+        try { return await task; } catch { return { state: 'unknown' }; }
+        finally { if (sessionStarts.get(id) === task) sessionStarts.delete(id); }
+    }
+
+    async function detachAll() {
+        managerClosing = true;
+        for (const id of businessRecoveries.keys()) cancelBusinessRecovery(id);
+        scheduler.clearAll();
+        for (const [id, wrk] of Object.entries(workers)) {
+            if (!wrk.process?.persistentSession) continue;
+            settleWorkerRequests(wrk);
+            await wrk.process.detach();
+            if (workers[id] === wrk) delete workers[id];
+        }
+    }
+
     scheduler.setIntervalTask('watchdog_tick', WATCHDOG_PING_MS, () => {
         const now = Date.now();
         for (const [accountId, wrk] of Object.entries(workers)) {
             if (!wrk || wrk.stopping) continue;
             if (now - Number(wrk.lastPongAt || 0) > WATCHDOG_TIMEOUT_MS) {
+                if (persistentMode) {
+                    wrk.lastPongAt = now;
+                    queueBusinessRecovery(accountId, wrk.process, 'SESSION_BUSINESS_WATCHDOG');
+                    continue;
+                }
                 const history = (restartHistory.get(accountId) || [])
                     .filter(at => now - at < 60 * 60 * 1000);
                 if (history.length >= WATCHDOG_MAX_RESTARTS) {
                     wrk.stopping = true;
-                    stopWorker(accountId);
+                    if (!persistentMode) stopWorkerForRecovery(accountId);
                     log('错误', `账号 ${wrk.name} Worker 连续无响应，已停止自动重启`, {
                         accountId, accountName: wrk.name
                     });
@@ -720,7 +1189,11 @@ function createWorkerManager(deps) {
                 log('错误', `账号 ${wrk.name} Worker 超过 90 秒无响应，正在自动重启`, {
                     accountId, accountName: wrk.name
                 });
-                if (account) restartWorker(account);
+                if (account && !persistentMode) restartWorker(account);
+                else if (account) {
+                    wrk.lastPongAt = now;
+                    tryAdoptAccountSession(account).catch(() => {});
+                }
                 continue;
             }
             try { wrk.process.send({ type: 'watchdog_ping', at: now }); } catch { }
@@ -753,6 +1226,7 @@ function createWorkerManager(deps) {
             // API 超时保护
             scheduler.setTimeoutTask(timerKey, timeoutMs, () => {
                 if (wrk.requests.has(reqId)) {
+                    try { wrk.process.cancelApi?.(reqId); } catch { }
                     wrk.requests.delete(reqId);
                     reject(new Error('API Timeout'));
                 }
@@ -762,7 +1236,8 @@ function createWorkerManager(deps) {
                 type: 'api_call',
                 id: reqId,
                 method,
-                args: actualArgs
+                args: actualArgs,
+                ...(wrk.process.persistentSession && Number.isFinite(timeoutMs) ? { dispatchDeadlineAt: Date.now() + Math.max(0, timeoutMs) } : {}),
             });
         });
     }
@@ -771,7 +1246,7 @@ function createWorkerManager(deps) {
         startWorker,
         stopWorker,
         restartWorker,
-        callWorkerApi
+        callWorkerApi, tryAdoptAccountSession, detachAll
     };
 }
 

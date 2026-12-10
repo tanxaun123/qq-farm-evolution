@@ -1,3 +1,13 @@
+
+// Persistent-session async operation tracking.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  resolveRemovableHarvestedLands = require('./business-state').wrapBusinessFunction('services/farm-land-analyzer.js:resolveRemovableHarvestedLands', resolveRemovableHarvestedLands);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getLandsDetail = require('./business-state').wrapBusinessFunction('services/farm-land-analyzer.js:getLandsDetail', getLandsDetail);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getLandsDetailForPanel = require('./business-state').wrapBusinessFunction('services/farm-land-analyzer.js:getLandsDetailForPanel', getLandsDetailForPanel);
+}
 const { PlantPhase, PHASE_NAMES } = require('../config/config');
 const { getPlantName, getKnownPlantName, getItemById, getPlantExp, getPlantByIdOrSeedId, getPlantGrowTime, getPlantGrowPhases, getSeedImageBySeedId, isSeedItem, getMutantDisplayPlantId, getMutantPlantImageByPhase, getMutantEffectsByIds } = require('../config/gameConfig');
 const { toNum, toTimeSec, getServerTimeSec, logWarn } = require('../utils/utils');
@@ -347,7 +357,8 @@ function getLandLifecycleState(land) {
 
 /** 根据最新土地数据分类收获过的地块 */
 function classifyHarvestedLandsByMap(landIds, landMap) {
-  const removable = [];
+  const dead = [];
+  const empty = [];
   const growing = [];
   const unknown = [];
 
@@ -356,15 +367,17 @@ function classifyHarvestedLandsByMap(landIds, landMap) {
     if (!land) { unknown.push(landId); continue; }
 
     const state = getLandLifecycleState(land);
-    if (state === 'dead' || state === 'empty') {
-      removable.push(landId);
+    if (state === 'dead') {
+      dead.push(landId);
+    } else if (state === 'empty' && !land.plant && !toNum(land.master_land_id) && !isOccupiedSlaveLand(land, landMap)) {
+      empty.push(landId);
     } else if (state === 'growing') {
       growing.push(landId);
     } else {
       unknown.push(landId);
     }
   }
-  return { removable, growing, unknown };
+  return { empty, dead, growing, unknown };
 }
 
 /**
@@ -375,14 +388,15 @@ function classifyHarvestedLandsByMap(landIds, landMap) {
 async function resolveRemovableHarvestedLands(harvestedLandIds, harvestResult) {
   const landIds = Array.isArray(harvestedLandIds) ? harvestedLandIds.filter(Boolean) : [];
   if (landIds.length === 0) {
-    return { removable: [], growing: [], fallbackRemoved: 0 };
+    return { empty: [], dead: [], removable: [], growing: [], fallbackRemoved: 0 };
   }
 
   // 先用收获结果中的数据构建土地映射
   const resultLandMap = buildLandMap(harvestResult && harvestResult.land);
   const classified = classifyHarvestedLandsByMap(landIds, resultLandMap);
 
-  const removable = [...classified.removable];
+  const empty = [...classified.empty];
+  const dead = [...classified.dead];
   const growing = [...classified.growing];
   let unknown = [...classified.unknown];
   const fallbackRemoved = 0;
@@ -393,7 +407,8 @@ async function resolveRemovableHarvestedLands(harvestedLandIds, harvestResult) {
       const landsReply = await getAllLands();
       const freshLandMap = buildLandMap(landsReply && landsReply.lands);
       const reclassified = classifyHarvestedLandsByMap(unknown, freshLandMap);
-      removable.push(...reclassified.removable);
+      empty.push(...reclassified.empty);
+      dead.push(...reclassified.dead);
       growing.push(...reclassified.growing);
       unknown = reclassified.unknown;
     } catch (err) {
@@ -407,7 +422,7 @@ async function resolveRemovableHarvestedLands(harvestedLandIds, harvestResult) {
 
   // 补拉后依然未知时必须保守跳过。收获响应可能省略 2x2 主地块，
   // 或全量土地响应暂时不完整；把未知状态当成枯死会误铲仍在生长/
-  // 进入下一季的合种作物。确认 empty/dead 的地块才允许铲除。
+  // 进入下一季的合种作物。只铲除确认枯死的作物，已确认的空地直接进入补种。
   if (unknown.length > 0) {
     logWarn('农场', `收后仍有 ${unknown.length} 块土地状态未知，已跳过铲除 (${unknown.join(',')})`, {
       module: 'farm',
@@ -418,7 +433,8 @@ async function resolveRemovableHarvestedLands(harvestedLandIds, harvestResult) {
   }
 
   return {
-    removable: [...new Set(removable)],
+    empty, dead,
+    removable: [...new Set([...dead, ...empty])],
     growing: [...new Set(growing)],
     fallbackRemoved
   };
@@ -426,24 +442,18 @@ async function resolveRemovableHarvestedLands(harvestedLandIds, harvestResult) {
 
 // ─── 地块详情（供前端展示）──
 
-function getLandTypeByLevel(level) {
-  const lv = toNum(level);
-  if (lv === 5) return 'purple';
-  if (lv === 4) return 'gold';
-  if (lv === 3) return 'black';
-  if (lv === 2) return 'red';
-  return 'normal';
-}
+const { getLandTypeByLevel } = require('../config/land-types');
 
 function getLandTypeNameByLevel(level) {
   const typeMap = {
+    blue: '蓝晶土地',
     purple: '紫土地',
     gold: '金土地',
     black: '黑土地',
     red: '红土地',
     normal: '普通地'
   };
-  return typeMap[getLandTypeByLevel(level)] || '';
+  return typeMap[getLandTypeByLevel(level)] || (toNum(level) > 0 ? `${toNum(level)}级土地` : '未知土地');
 }
 
 function getQixiDewStatus(plant) {
@@ -597,7 +607,7 @@ async function getLandsDetail() {
         id: landId, unlocked: true, status,
         plantName: displayName, plantId, displayPlantId, seedId, seedImage, plantImage,
         phase, imagePhase: toNum(currentPhase.image_phase), phaseName, currentSeason, totalSeason,
-        matureInSec, totalGrowTime, phaseStartTime, phaseEndTime,
+        matureInSec, matureAtSec: matureTime, totalGrowTime, phaseStartTime, phaseEndTime,
         needWater, needWeed, needBug,
         stealable: !!plant.stealable,
         level, maxLevel, landsLevel, landSize, landType, landTypeName,
@@ -666,3 +676,12 @@ module.exports = {
   getLandsDetailForPanel,
   invalidatePanelLandsCache
 };
+
+// Persistent-session data capsule. No handles, functions or in-flight work.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  const { registerDataState } = require('./business-state');
+  registerDataState('services/farm-land-analyzer.js', () => ({ panelLandsCache, panelLandsCacheAt }), value => {
+      panelLandsCache = value.panelLandsCache;
+      panelLandsCacheAt = value.panelLandsCacheAt;
+  }, { idle: () => !panelLandsInFlight, });
+}

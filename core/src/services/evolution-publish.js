@@ -1,25 +1,10 @@
 'use strict';
-/**
- * 进化发布与隔离工作区（2026-10-07 Stage C）。
- *
- * 职责（全部「先证明后动作」，任何一步不可证明即拒绝，不动原库）：
- * - 私有保留源清单（hold manifest）：绑定原库 common-dir/公开基线 + 逐文件
- *   内容/权限/暂存指纹 + 整体工作区指纹。只在本机 0600 私有文件里，永不入 git。
- * - 任务工作区：fresh 任务在「独立验证过的公开远端 HEAD」上建分离 worktree
- *   （共享原库 git-common-dir → 会话登记跨工作区存活），路径必须落在
- *   <repoRoot>/tmp/evolution-workspaces/<runId>/ 边界内（符号链接/外穿硬拒）。
- * - 发布门：对真实提交范围做隐私扫描 + 远端身份核对（必须是建区时的公开基线，
- *   漂移即拒、绝不 force）+ 非强制 push HEAD:main + ls-remote 复核相等。
- * - 运行时工作区：已接受公开提交上的干净 worktree，供应用 helper 做有证明的
- *   目标根切换；Bot 启动上下文（argv/cwd/env）只按「被证明的源根 → 目标根」
- *   前缀映射，映射不可证明即在停服前失败。
- */
+/** Verified source workspaces, retained-source fingerprints and runtime switching. */
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { inspectWorktree } = require('./evolution-worktree');
-const { auditGitRange } = require('./privacy-guard');
 const { logicSnapshot, getValidationSummary } = require('./evolution-validation');
 
 const WORKSPACE_DIR_NAME = 'tmp/evolution-workspaces';
@@ -383,6 +368,11 @@ function validatedModeSource(repoRoot, sourceRoot, commit, dataDir, options) {
   if (!provenance || provenance.taskRoot !== sourceRoot
     || !verifyTaskWorkspace(repoRoot, provenance, { expectedHead: commit, env: options.env }).ok
     || inspectWorktree(sourceRoot, { env: options.env }).dirty) throw publishError('mode_source_unverified');
+  if (options.publishedRelease) {
+    const release = require('./program-update-cache').publishedRelease(dataDir, sourceRoot, commit);
+    if (release.runId !== provenance.runId) throw publishError('release_run_mismatch');
+    return { root: sourceRoot, fingerprint: release.fingerprint };
+  }
   const validation = getValidationSummary(dataDir);
   const checks = fs.existsSync(path.join(sourceRoot, 'web/package.json')) ? 'backend,frontend' : 'backend';
   if (validation.state !== 'passed' || validation.checks.join(',') !== checks
@@ -503,33 +493,6 @@ function verifyRunningRuntime({ record, repoRoot, cwd = '', entry = '', dataDir 
   }
 }
 
-// ---------------------------------------------------------------------------
-// 发布门（任务工作区内执行；原库零改动）
-// ---------------------------------------------------------------------------
-
-/**
- * 从任务工作区发布：真实提交范围隐私扫描 → 远端仍是建区基线（漂移即拒，绝不
- * force/绝不伪造收口）→ 非强制 push HEAD:main → ls-remote 复核相等。
- */
-async function publishFromWorkspace({ taskRoot, base, head, expectedBase, reviewedOrchestrationFiles = [], push = true, options = {} }) {
-  if (!SHA_RE.test(String(head || ''))) return { ok: false, reason: 'invalid_head' };
-  const remoteHead = remoteMainHead(taskRoot, options);
-  if (remoteHead === head) return { ok: true, alreadyAtRemote: true };
-  const baseline = String(expectedBase || base || '');
-  if (!SHA_RE.test(baseline)) return { ok: false, reason: 'baseline_unprovable' };
-  if (remoteHead !== baseline) return { ok: false, reason: 'remote_drift', remoteHead };
-  const audit = auditGitRange(taskRoot, baseline, head, { reviewedOrchestrationFiles, runtimeTerms: options.runtimeTerms });
-  if (!audit.ok) return { ok: false, reason: 'privacy_blocked', findings: audit.findings };
-  if (!push) return { ok: true, pushed: false };
-  try {
-    pubGit(taskRoot, ['push', 'origin', 'HEAD:main'], { timeoutMs: 120_000, env: options.env });
-  } catch (error) {
-    return { ok: false, reason: 'push_failed', error: String(error.stderr || error.reason || '').slice(0, 300) };
-  }
-  if (remoteMainHead(taskRoot, options) !== head) return { ok: false, reason: 'remote_verification_failed' };
-  return { ok: true, pushed: true };
-}
-
 /** 任务工作区收尾（B7）：只退役「已验证 + 干净 + HEAD 未漂移」的已收口任务树
  * （非强制 remove，脏树天然失败）。脏/未审/身份漂移的候选绝不删除，运行时根
  * （新部署本体）永不在此删除；删不掉就留在原地交人工核对。 */
@@ -537,6 +500,10 @@ function pruneTaskWorkspace(repoRoot, provenance, options = {}) {
   if (!provenance?.taskRoot) return false;
   const verify = verifyTaskWorkspace(repoRoot, provenance, options);
   if (!verify.ok) return false;
+  try {
+    const dataDir = options.dataDir || require('../config/runtime-paths').getDataDir();
+    if (require('../runtime/session-update').pinnedSessionRoots(dataDir).has(path.resolve(provenance.taskRoot))) return false;
+  } catch { return false; }
   const inspected = inspectWorktree(provenance.taskRoot, { env: options.env });
   if (inspected.dirty || inspected.files.length) return false;
   try {
@@ -656,11 +623,11 @@ module.exports = {
   holdDigest,
   realCommonDir,
   createTaskWorkspace,
+  wireRuntimeResources,
   verifyTaskWorkspace,
   prepareRuntimeWorkspace,
   verifyRunningRuntime,
   ensureLegacyShareFile,
-  publishFromWorkspace,
   pruneTaskWorkspace,
   mapBotContextToTarget,
   recordProvenance,

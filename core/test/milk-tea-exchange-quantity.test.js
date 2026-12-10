@@ -1,10 +1,11 @@
+// Historical retired milk-tea behavior. Current page/store retirement is tested separately.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const h = require('./activity-availability.test');
 const service = require('../src/services/milk-tea-activity');
 const roots = [];
-const componentFile = path.join(h.WEB, 'src/components/activity/MilkTeaActivityPanel.vue');
+const componentFile = path.join(__dirname, 'fixtures/MilkTeaActivityPanel.vue');
 const guarded = [__filename, componentFile, path.resolve(__dirname, '../src/services/milk-tea-activity.js'), path.join(h.WEB, 'src/stores/activity.ts')];
 const before = guarded.map(h.fingerprintOf);
 test.after(() => {
@@ -70,7 +71,9 @@ test('unknown stock or quota is not displayed as zero, and large costs do not ro
 
 test('actual default overview includes current bounds using one existing inventory read for all catalog materials', async () => {
   const calls = [];
-  const now = Date.now();
+  // 固定营业 UTC 锚（与 milk-tea-operate.test.js 同源）：默认 overview 的 options.now
+  // 注入固定值，窗口从同一时刻生成，官方公告结算兜底相对该锚保持未来。
+  const now = Math.floor(Date.parse('2026-10-20T12:00:00Z') / 1000) * 1000;
   const start = Math.floor(now / 1000) - 60;
   const end = start + 3600;
   const g = goods({ costs: [{ id: 1041, count: '100' }, { id: 1001, count: '20' }] });
@@ -89,7 +92,8 @@ test('each real product card displays remaining quota and owns its independent q
   const f = panel([row(), row({ id: 9002, name: '白桃种子', purchaseLimit: 0, costs: [{ id: 1041, count: '200', name: '奶茶券' }] })]);
   assert.match(h.textOf(f.root), /剩余 4 份/); assert.match(h.textOf(f.root), /服务端未设置限购/);
   set(f.root, '甜莓种子兑换数量', 3); await h.vue.nextTick();
-  const max = h.buttonsOf(f.root).filter(n => h.textOf(n).trim() === '最大'); assert.equal(max.length, 2);
+  const exchange = h.findAll(f.root, n => String(n.props.class || '').split(/\s+/).includes('milk-exchange-controls'));
+  const max = exchange.flatMap(card => h.buttonsOf(card).filter(n => h.textOf(n).trim() === '最大')); assert.equal(max.length, 2);
   h.click(max[1]); await h.vue.nextTick();
   const first = control(f.root, '甜莓种子兑换数量');
   const second = control(f.root, '白桃种子兑换数量');
@@ -130,7 +134,7 @@ test('actual page refreshes remaining allowance after a confirmed exchange throu
   const api = h.apiMock();
   api.setGet(async () => ({ data: { ok: true, activity: activity([row({ purchasedCount: purchased })]) } }));
   api.setPost(async (_url, body) => { assert.equal(body.action, 'exchange'); purchased += body.input.count; return { data: { ok: true, action: 'exchange' } }; });
-  const page = h.mountActivityPage(api); roots.push(page.root); await h.flush();
+  const page = h.mountHistoricalActivityPage(api); roots.push(page.root); await h.flush();
   set(page.root, '甜莓种子兑换数量', 2); await h.vue.nextTick();
   h.click(button(page.root, '确认兑换 甜莓种子 × 2')); await h.vue.nextTick();
   assert.equal(api.calls.post.length, 0);

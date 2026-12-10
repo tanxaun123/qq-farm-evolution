@@ -17,30 +17,69 @@ function deferred() {
   return { promise, resolve };
 }
 function fixture(t, keepAlive = async () => ({ Success: true })) {
-  const account = { id: 'runtime-fixture', name: 'Fixture', wxid: 'fixture',
+  const account = { id: 'runtime-fixture', name: 'Fixture', platform: 'wx', wxid: 'fixture',
     loginBuffer: 'fixture-buffer', refreshtoken: 'fixture-refresh',
     wxCredentialExpiresAt: Date.now() + 2 * 3600000 };
   const counters = { writes: 0, restarts: 0, codeCalls: 0, keepCalls: 0 };
+  const notices = [];
+  const config = { enabled: true };
   const original = adapter.getFarmCode;
   adapter.getFarmCode = async () => {
     counters.codeCalls += 1;
     return { Success: true, Data: { code: 'fixture-code' } };
   };
   const svc = createAutoCodeRefreshService({
-    store: { isAccountAutoLogin: () => true, getAutoCodeRefresh: () => ({ enabled: true }),
+    store: { isAccountAutoLogin: () => true, getAutoCodeRefresh: () => config,
       getKickoutRelogin: () => ({ delayMinutes: 0.00001 }) },
-    getAccounts: () => ({ accounts: [account] }),
+    getAccounts: () => ({ accounts: [{ ...account }] }),
     addOrUpdateAccount: patch => { Object.assign(account, patch); counters.writes += 1; },
     resolveWorkerControls: () => ({ restartWorker: () => { counters.restarts += 1; } }),
     keepWxCredentialAlive: async () => { counters.keepCalls += 1; return keepAlive(account); },
     getCredentialKeepaliveDelayMs: () => counters.keepCalls === 0 ? 1 : 100000,
-    log: () => {}, addAccountLog: () => {},
+    log: (_tag, message) => notices.push(message), addAccountLog: () => {},
   });
   t.after(() => { svc.stopAccount(account.id); adapter.getFarmCode = original; });
-  return { account, counters, svc };
+  return { account, config, counters, svc, notices };
 }
 const tasksFor = id => getSchedulerRegistrySnapshot('auto_code_refresh').schedulers
   .flatMap(s => s.tasks.map(task => task.name)).filter(name => name.endsWith(`_${id}`));
+
+test('Code确认更新才记今日动作，不记录原始Code；同Code重复回包不多记', async (t) => {
+  const { account, svc } = fixture(t);
+  account.id = 'runtime-observe';
+  account.code = 'before-refresh';
+  const original = adapter.getFarmCode;
+  adapter.getFarmCode = async () => ({ Success: true, Data: { code: 'after-refresh' } });
+  try {
+    assert.equal(await svc.refreshAccountCode(account.id, 'manual_relogin'), true);
+    assert.equal(await svc.refreshAccountCode(account.id, 'manual_relogin'), true);
+    const rows = require('../src/services/daily-events').getTodayEvents(account.id);
+    assert.equal(rows.filter(row => row.type === 'auto_login').length, 1);
+    assert.doesNotMatch(JSON.stringify(rows), /before-refresh|after-refresh|fixture-buffer|fixture-refresh/);
+  } finally { adapter.getFarmCode = original; }
+});
+
+test('保存后账号消失或保存未生效时不借业务fallback伪造今日更新动作', async (t) => {
+  const original = adapter.getFarmCode;
+  adapter.getFarmCode = async () => ({ Success: true, Data: { code: 'unpersisted-result' } });
+  try {
+    for (const variant of ['missing', 'unchanged']) {
+      const account = { id: `persist-observe-${variant}`, code: 'old-value', name: 'Fixture', platform: 'wx', wxid: 'fixture',
+        loginBuffer: 'fixture-buffer', wxCredentialExpiresAt: Date.now() + 2 * 3600000 };
+      let attemptedSave = false;
+      const svc = createAutoCodeRefreshService({
+        store: { isAccountAutoLogin: () => true, getAutoCodeRefresh: () => ({ enabled: true }) },
+        getAccounts: () => ({ accounts: variant === 'missing' && attemptedSave ? [] : [account] }),
+        addOrUpdateAccount: () => { attemptedSave = true; },
+        resolveWorkerControls: () => ({ restartWorker: () => undefined }), log() {}, addAccountLog() {},
+      });
+      t.after(() => svc.stopAccount(account.id));
+      await svc.refreshAccountCode(account.id, 'manual_relogin');
+      assert.equal(attemptedSave, true);
+      assert.equal(require('../src/services/daily-events').getTodayEvents(account.id).filter(row => row.type === 'auto_login').length, 0);
+    }
+  } finally { adapter.getFarmCode = original; }
+});
 
 test('到期预刷新明确失败后不再申请 Code，新凭据后恢复', async (t) => {
   let terminal = true;
@@ -92,6 +131,76 @@ test('并发恢复只换一次 Code 并重启一次 Worker', async (t) => {
   assert.equal(counters.codeCalls, 1);
   assert.equal(counters.writes, 1);
   assert.equal(counters.restarts, 1);
+});
+
+test('QQ 登录失效时跳过微信换码、保活和重登排程', async (t) => {
+  const { account, config, counters, svc, notices } = fixture(t);
+  account.platform = 'qq';
+  account.wxid = '';
+  config.enabled = false;
+  assert.equal(await svc.refreshAccountCode(account.id, 'ws_400'), false);
+  svc.scheduleAccount(account.id);
+  assert.deepEqual(notices, []);
+
+  // 默认方案打开开关或账号残留微信字段时，仍以登录平台为准。
+  config.enabled = true;
+  account.wxid = 'stale-wxid';
+  assert.equal(await svc.refreshAccountCode(account.id, 'ws_400'), false);
+  assert.equal(svc.scheduleRelogin(account.id, 'ws_400_refresh_failed'), false);
+  assert.equal(svc.scheduleKickoutRelogin(account.id, 'kickout:test'), false);
+  svc.scheduleAccount(account.id);
+  assert.deepEqual(tasksFor(account.id), []);
+  assert.deepEqual(notices, []);
+  assert.deepEqual(counters, { writes: 0, restarts: 0, codeCalls: 0, keepCalls: 0 });
+});
+
+test('关闭微信断线自动恢复时跳过 400 换码，仍可手动重连', async (t) => {
+  const { account, config, counters, svc, notices } = fixture(t);
+  config.enabled = false;
+  assert.equal(await svc.refreshAccountCode(account.id, 'ws_400'), false);
+  assert.equal(svc.scheduleRelogin(account.id, 'ws_400_refresh_failed'), false);
+  assert.deepEqual(tasksFor(account.id), []);
+  assert.deepEqual(notices, []);
+  assert.deepEqual(counters, { writes: 0, restarts: 0, codeCalls: 0, keepCalls: 0 });
+  assert.equal(await svc.refreshAccountCode(account.id, 'manual_relogin'), true);
+  assert.equal(counters.codeCalls, 1);
+  assert.equal(counters.restarts, 1);
+});
+
+test('离线等待接管期间改存 QQ 后不发送旧微信续期或重登', async (t) => {
+  const { account, counters, notices, svc } = fixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  assert.equal(svc.scheduleKickoutRelogin(account.id), true);
+  assert.equal(tasksFor(account.id).length, 2);
+
+  Object.assign(account, { platform: 'qq', credentialGeneration: 'qq-generation' });
+  const previousNotices = notices.length;
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+
+  assert.deepEqual(counters, { writes: 0, restarts: 0, codeCalls: 0, keepCalls: 0 });
+  assert.deepEqual(tasksFor(account.id), []);
+  assert.equal(notices.length, previousNotices);
+});
+
+test('旧换码在账号改存 QQ 后返回时不覆盖登录码、不启动 Worker', async (t) => {
+  const { account, counters, svc } = fixture(t);
+  const started = deferred();
+  const response = deferred();
+  adapter.getFarmCode = async () => {
+    started.resolve();
+    return response.promise;
+  };
+
+  const refresh = svc.refreshAccountCode(account.id, 'ws_400');
+  await started.promise;
+  Object.assign(account, { platform: 'qq', credentialGeneration: 'qq-generation', code: 'qq-fixture-code' });
+  response.resolve({ Success: true, Data: { code: 'stale-wx-code' } });
+
+  assert.equal(await refresh, false);
+  assert.equal(account.code, 'qq-fixture-code');
+  assert.equal(counters.writes, 0);
+  assert.equal(counters.restarts, 0);
 });
 
 test('停止后迟到 Code 不写回也不重新启动账号', async (t) => {
@@ -162,4 +271,17 @@ test('接管请求期间手动停止，迟到失败不能重新挂接管定时�
   old.resolve({ Success: false, Message: 'temporary timeout' });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(tasksFor(account.id), []);
+});
+
+
+test('management reschedule replaces one task while announcing unchanged setup once', t => {
+  const f = fixture(t);
+  f.svc.scheduleAccount(f.account.id); f.svc.rescheduleAll();
+  assert.equal(tasksFor(f.account.id).filter(name => name === `wx_keepalive_${f.account.id}`).length, 1);
+  assert.equal(f.notices.filter(message => message.includes('在线保活已启用')).length, 1);
+  assert.equal(f.notices.filter(message => message.includes('断线自动恢复已启用')).length, 1);
+  assert.deepEqual(f.counters, { writes: 0, restarts: 0, codeCalls: 0, keepCalls: 0 });
+  f.svc.stopAccount(f.account.id); f.svc.scheduleAccount(f.account.id);
+  assert.equal(f.notices.filter(message => message.includes('在线保活已启用')).length, 2);
+  assert.equal(tasksFor(f.account.id).filter(name => name === `wx_keepalive_${f.account.id}`).length, 1);
 });

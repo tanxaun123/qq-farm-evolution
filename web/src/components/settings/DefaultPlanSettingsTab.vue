@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import type { SellFruitScope } from '@/stores/setting'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import api from '@/api'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import AutomationSettingsTab from '@/components/settings/AutomationSettingsTab.vue'
 import StrategySettingsTab from '@/components/settings/StrategySettingsTab.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
+import { defaultRequestPolicy } from '@/utils/request-policy'
 
 interface BagSeedItem {
   seedId: number
@@ -42,9 +44,14 @@ const exists = ref(false)
 const enabled = ref(true)
 const updatedAt = ref(0)
 let draggedSeedId: number | null = null
+let disposed = false
+onBeforeUnmount(() => {
+  disposed = true
+})
 
 const strategySettings = ref(createStrategySettings())
 const automationSettings = ref(createAutomationSettings())
+const includeKickoutRelogin = ref(false)
 const autoCodeRefresh = ref({ enabled: false, intervalMinutes: 60 })
 
 function createStrategySettings() {
@@ -53,11 +60,14 @@ function createStrategySettings() {
     preferredSeedId: 0,
     prioritize2x2Crops: false,
     bagSeedPriority: [] as number[],
+    bagSeedSkip: [] as number[],
+    shopWhenBagSeedsSkipped: false,
     bagSeedFallbackStrategy: 'level',
     stealDelaySeconds: 1,
     plantOrderRandom: true,
     plantDelaySeconds: 2,
     intervals: { farmMin: 8, farmMax: 12, helpMin: 30, helpMax: 35, stealMin: 25, stealMax: 30 },
+    requestPolicy: defaultRequestPolicy(),
     friendQuietHours: { enabled: false, start: '23:00', end: '07:00', minSleepMinutes: 1, maxSleepMinutes: 120, wakeBeforeMinutes: 66, watchlistWakeBeforeMinutes: 122, pauseUntil: '', idleProtectionEnabled: false },
   }
 }
@@ -69,7 +79,27 @@ function createAutomationSettings() {
       harvest: false,
       plant: false,
       task: false,
+  dog_auto_feed: false,
+      milk_tea_auto_rewards: false,
+      milk_tea_auto_seeds: false,
+      milk_tea_auto_work: false,
+      milk_tea_auto_upgrade: false,
+      milk_tea_auto_craft: false,
+      milk_tea_auto_hire: false,
+      milk_tea_auto_open: false,
+      milk_tea_auto_boost: false,
+      milk_tea_hire_policy: { durationId: 1, ticketDailyLimit: '480', ticketReserve: '8000' },
+      milk_tea_work_interaction_type: 1,
+      milk_tea_seed_policy: {
+        targetSeedIds: [] as number[],
+        targetStock: 24,
+        coinReserve: '1000000',
+        coinDailyLimit: '240000',
+        ticketReserve: '8000',
+        ticketDailyLimit: '0',
+      },
       sell: false,
+      sell_fruit_scope: 'normal' as SellFruitScope,
       friend: false,
       farm_push: false,
       land_upgrade: false,
@@ -93,7 +123,7 @@ function createAutomationSettings() {
       fertilizer_smart_seconds: 300,
     },
     autoAcceptFriendMinLevel: 0,
-    kickoutRelogin: { delayMinutes: 0, validUntil: '' },
+    kickoutRelogin: { delayMinutes: 0, validUntil: '', maxAttempts: 0 },
     fertilizerBuyOrganicCount: 1,
     fertilizerBuyOrganicThresholdHours: 10,
     fertilizerBuyNormalCount: 1,
@@ -105,22 +135,31 @@ function createAutomationSettings() {
 }
 
 function applyPlan(data: any) {
-  const config = data?.config || {}
+  const { kickoutRelogin, ...config } = data?.config || {}
   exists.value = data?.exists === true
+  includeKickoutRelogin.value = exists.value && !!kickoutRelogin
   enabled.value = data?.enabled !== false
   updatedAt.value = Number(data?.updatedAt) || 0
   strategySettings.value = {
     ...createStrategySettings(),
     ...config,
+    requestPolicy: { ...createStrategySettings().requestPolicy, ...(config.requestPolicy || {}) },
     intervals: { ...createStrategySettings().intervals, ...(config.intervals || {}) },
     friendQuietHours: { ...createStrategySettings().friendQuietHours, ...(config.friendQuietHours || {}) },
     bagSeedPriority: Array.isArray(config.bagSeedPriority) ? [...config.bagSeedPriority] : [],
+    bagSeedSkip: Array.isArray(config.bagSeedSkip) ? [...config.bagSeedSkip] : [],
   }
   const automationDefaults = createAutomationSettings()
+  const sellFruitScope = config.automation?.sell_fruit_scope
   automationSettings.value = {
     ...automationDefaults,
     ...config,
-    automation: { ...automationDefaults.automation, ...(config.automation || {}) },
+    automation: {
+      ...automationDefaults.automation,
+      ...(config.automation || {}),
+      sell_fruit_scope: sellFruitScope === 'golden' || sellFruitScope === 'both' ? sellFruitScope : 'normal',
+    },
+    kickoutRelogin: { ...automationDefaults.kickoutRelogin, ...kickoutRelogin },
   }
   autoCodeRefresh.value = {
     enabled: config.autoCodeRefresh?.enabled === true,
@@ -169,7 +208,9 @@ function buildConfig() {
   return {
     ...strategySettings.value,
     // Both drafts contain the loaded config; only automation fields may override current strategy edits.
-    ...Object.fromEntries(automationKeys.map(key => [key, automationSettings.value[key]])),
+    ...Object.fromEntries(automationKeys
+      .filter(key => key !== 'kickoutRelogin' || includeKickoutRelogin.value)
+      .map(key => [key, automationSettings.value[key]])),
     autoCodeRefresh: autoCodeRefresh.value,
   }
 }
@@ -178,11 +219,15 @@ async function fetchPlan() {
   loading.value = true
   try {
     const { data } = await api.get('/api/settings/default-plan')
-    if (data?.ok)
-      applyPlan(data.data)
+    if (disposed)
+      return
+    if (!data?.ok || !data.data?.config)
+      throw new Error(data?.error || '默认方案状态未取得')
+    applyPlan(data.data)
   }
   catch (error: any) {
-    emit('notify', error.response?.data?.error || '默认方案加载失败', 'danger')
+    if (!disposed)
+      emit('notify', error.response?.data?.error || error.message || '默认方案加载失败', 'danger')
   }
   finally {
     loading.value = false
@@ -190,19 +235,24 @@ async function fetchPlan() {
 }
 
 async function savePlan() {
+  if (saving.value)
+    return
   saving.value = true
   try {
     const { data } = await api.put('/api/settings/default-plan', {
       enabled: enabled.value,
       config: buildConfig(),
     })
+    if (disposed)
+      return
     if (!data?.ok)
       throw new Error(data?.error || '保存失败')
     applyPlan(data.data)
     emit('notify', '默认方案已保存')
   }
   catch (error: any) {
-    emit('notify', error.response?.data?.error || error.message || '默认方案保存失败', 'danger')
+    if (!disposed)
+      emit('notify', error.response?.data?.error || error.message || '默认方案保存失败', 'danger')
   }
   finally {
     saving.value = false
@@ -384,6 +434,7 @@ onMounted(fetchPlan)
     <AutomationSettingsTab
       v-else
       v-model:settings="automationSettings"
+      v-model:include-kickout-relogin="includeKickoutRelogin"
       v-model:auto-code-refresh="autoCodeRefresh"
       current-account-id="default-plan"
       :current-account-name="null"
@@ -391,6 +442,7 @@ onMounted(fetchPlan)
       :saving="saving"
       :auto-code-refreshing="false"
       :show-run-auto-code-refresh="false"
+      :template-mode="true"
       title="默认自动控制"
       save-label="保存默认方案"
       :fertilizer-land-type-options="fertilizerLandTypeOptions"

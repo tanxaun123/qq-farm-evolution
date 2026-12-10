@@ -1,19 +1,41 @@
+import type { SellFruitScope } from '@/stores/setting'
 import type { Ref } from 'vue'
 import { storeToRefs } from 'pinia'
-import { ref } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import api from '@/api'
-import { useSettingStore } from '@/stores/setting'
+import { normalizeSellFruitScope, useSettingStore } from '@/stores/setting'
 
 type AlertType = 'primary' | 'danger'
 
-const allFertilizerLandTypes = ['purple', 'gold', 'black', 'red', 'normal']
+const defaultFertilizerLandTypes = ['purple', 'gold', 'black', 'red', 'normal']
+const allFertilizerLandTypes = ['blue', ...defaultFertilizerLandTypes]
 
 const defaultAutomation = {
   farm: false,
   harvest: false,
   plant: false,
   task: false,
+  dog_auto_feed: false,
+  milk_tea_auto_rewards: false,
+  milk_tea_auto_seeds: false,
+  milk_tea_auto_work: false,
+  milk_tea_auto_upgrade: false,
+  milk_tea_auto_craft: false,
+  milk_tea_auto_hire: false,
+  milk_tea_auto_open: false,
+  milk_tea_auto_boost: false,
+  milk_tea_hire_policy: { durationId: 1, ticketDailyLimit: '480', ticketReserve: '8000' },
+  milk_tea_work_interaction_type: 1,
+  milk_tea_seed_policy: {
+    targetSeedIds: [] as number[],
+    targetStock: 24,
+    coinReserve: '1000000',
+    coinDailyLimit: '240000',
+    ticketReserve: '8000',
+    ticketDailyLimit: '0',
+  },
   sell: false,
+  sell_fruit_scope: 'normal' as SellFruitScope,
   friend: false,
   farm_push: false,
   land_upgrade: false,
@@ -33,7 +55,7 @@ const defaultAutomation = {
   fertilizer: 'none',
   skip_own_weed_bug: false,
   fertilizer_multi_season: false,
-  fertilizer_land_types: [...allFertilizerLandTypes],
+  fertilizer_land_types: [...defaultFertilizerLandTypes],
   fertilizer_smart_seconds: 300,
 }
 
@@ -50,10 +72,11 @@ export function useAutomationSettings({
   const localAutomationSettings = ref({
     automation: {
       ...defaultAutomation,
+      fertilizer_land_types: [...defaultFertilizerLandTypes],
       fertilizer: 'normal',
     },
     autoAcceptFriendMinLevel: 0,
-    kickoutRelogin: { delayMinutes: 0, validUntil: '' },
+    kickoutRelogin: { delayMinutes: 0, validUntil: '', maxAttempts: 0 },
     fertilizerBuyOrganicCount: 10,
     fertilizerBuyOrganicThresholdHours: 10,
     fertilizerBuyNormalCount: 10,
@@ -68,10 +91,21 @@ export function useAutomationSettings({
     intervalMinutes: 60,
   })
 
+  let saveEpoch = 0
+  let disposed = false
+  onBeforeUnmount(() => {
+    disposed = true
+    saveEpoch++
+  })
   const automationSaving = ref(false)
+  watch(currentAccountId, () => {
+    saveEpoch++
+    automationSaving.value = false
+  })
   const autoCodeRefreshing = ref(false)
 
   const fertilizerLandTypeOptions = [
+    { label: '蓝晶土地', value: 'blue' },
     { label: '紫土地', value: 'purple' },
     { label: '金土地', value: 'gold' },
     { label: '黑土地', value: 'black' },
@@ -92,7 +126,7 @@ export function useAutomationSettings({
   ]
 
   function normalizeFertilizerLandTypes(input: unknown) {
-    const source = Array.isArray(input) ? input : allFertilizerLandTypes
+    const source = Array.isArray(input) ? input : defaultFertilizerLandTypes
     const normalized: string[] = []
     for (const item of source) {
       const value = String(item || '').trim().toLowerCase()
@@ -114,7 +148,23 @@ export function useAutomationSettings({
           }
         : { ...defaultAutomation }
 
+      localAutomationSettings.value.automation.sell_fruit_scope = normalizeSellFruitScope(settings.value.automation?.sell_fruit_scope)
       localAutomationSettings.value.automation.fertilizer_land_types = normalizeFertilizerLandTypes(localAutomationSettings.value.automation.fertilizer_land_types)
+      // 奶茶自主动作策略深拷贝兜底：旧配置无该对象时补推荐默认值
+      const policyDefaults = defaultAutomation.milk_tea_seed_policy
+      const loadedPolicy: Partial<typeof policyDefaults> = settings.value.automation?.milk_tea_seed_policy || {}
+      localAutomationSettings.value.automation.milk_tea_seed_policy = {
+        targetSeedIds: [...(loadedPolicy.targetSeedIds || [])],
+        targetStock: loadedPolicy.targetStock ?? policyDefaults.targetStock,
+        coinReserve: loadedPolicy.coinReserve ?? policyDefaults.coinReserve,
+        coinDailyLimit: loadedPolicy.coinDailyLimit ?? policyDefaults.coinDailyLimit,
+        ticketReserve: loadedPolicy.ticketReserve ?? policyDefaults.ticketReserve,
+        ticketDailyLimit: loadedPolicy.ticketDailyLimit ?? policyDefaults.ticketDailyLimit,
+      }
+      localAutomationSettings.value.automation.milk_tea_hire_policy = {
+        ...defaultAutomation.milk_tea_hire_policy,
+        ...settings.value.automation?.milk_tea_hire_policy,
+      }
       if (localAutomationSettings.value.automation.fertilizer_smart_seconds === undefined) {
         localAutomationSettings.value.automation.fertilizer_smart_seconds = 300
       }
@@ -122,6 +172,7 @@ export function useAutomationSettings({
       localAutomationSettings.value.kickoutRelogin = {
         delayMinutes: 0,
         validUntil: '',
+        maxAttempts: 0,
         ...(settings.value.kickoutRelogin || {}),
       }
       localAutomationSettings.value.fertilizerBuyOrganicCount = settings.value.fertilizerBuyOrganicCount ?? 10
@@ -146,9 +197,13 @@ export function useAutomationSettings({
   }
 
   async function saveAutomationSettings() {
+    if (automationSaving.value)
+      return
     if (!currentAccountId.value)
       return
     const accountId = String(currentAccountId.value)
+    const epoch = ++saveEpoch
+    const active = () => !disposed && epoch === saveEpoch && String(currentAccountId.value) === accountId
     automationSaving.value = true
     try {
       localAutoCodeRefresh.value.intervalMinutes = normalizeAutoCodeRefreshInterval(localAutoCodeRefresh.value.intervalMinutes)
@@ -166,7 +221,9 @@ export function useAutomationSettings({
         goldenBugKeepCount: localAutomationSettings.value.goldenBugKeepCount,
         goldenBugRoundLimit: localAutomationSettings.value.goldenBugRoundLimit,
       }
-      const res = await settingStore.saveSettings(accountId, fullSettings)
+      const res = await settingStore.saveSettings(accountId, fullSettings, active)
+      if (!active())
+        return
       if (res.ok) {
         showAlert('自动控制设置已保存', 'primary')
 
@@ -199,8 +256,13 @@ export function useAutomationSettings({
         showAlert(`保存失败: ${res.error}`, 'danger')
       }
     }
+    catch (error: any) {
+      if (active())
+        showAlert(error?.response?.data?.error || error?.message || '自动控制保存失败', 'danger')
+    }
     finally {
-      automationSaving.value = false
+      if (active())
+        automationSaving.value = false
     }
   }
 

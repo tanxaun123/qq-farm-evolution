@@ -129,19 +129,16 @@ test('千星活动没有说明证据时不凭 type 或 protobuf 字段猜玩法'
   assert.deepEqual(rules.ruleWarnings, []);
 });
 
-test('千星历史只读状态使用 List 验证后的 GetGroup，扫描面板仍能解释说明玩法', () => {
+test('千星历史只读状态使用 List 验证后的 GetGroup', () => {
   const serviceSource = fs.readFileSync(path.join(__dirname, '../src/services/activity.js'), 'utf8');
   const getStarStart = serviceSource.indexOf('async function getStarActivity()');
   const getStarEnd = serviceSource.indexOf('async function claimStarRecordRewards()', getStarStart);
   const getStarSource = serviceSource.slice(getStarStart, getStarEnd);
-  const scanSource = fs.readFileSync(path.join(__dirname, '../../web/src/components/admin/AdminActivityUpdatePanel.vue'), 'utf8');
 
   assert.match(getStarSource, /listActivityGroups\(\)/);
   assert.match(getStarSource, /getActivityGroup\(/);
   assert.doesNotMatch(getStarSource, /operateActivityReply\(/);
   assert.doesNotMatch(serviceSource, /STAR_SHOP_OPEN_CMD/);
-  assert.match(scanSource, /星宿轮转与每日馈赠/);
-  assert.match(scanSource, /游记周期与补领边界/);
 });
 
 test('过期千星自动开关、例行入口和专属页面已停用，历史协议解析仍保留', () => {
@@ -159,7 +156,9 @@ test('过期千星自动开关、例行入口和专属页面已停用，历史�
   assert.doesNotMatch(settingsSource, /star_passport_claim|star_record_claim|自动领取千星/);
   assert.doesNotMatch(activityViewSource, /StarRecordPanel|HeluPassportPanel|HeluSolarTermsPanel|HeluExchangePanel/);
   assert.doesNotMatch(activityViewSource, /fetchHeluActivity|千星游记|观星礼录|星砂兑换商店|节令小札/);
-  assert.match(activityViewSource, /BearActivityPanel|S3 萌宠/);
+  assert.doesNotMatch(activityViewSource, /FriendRecallActivityPanel/);
+  assert.match(activityViewSource, /FestivalSignInPanel/);
+  assert.doesNotMatch(activityViewSource, /MilkTeaActivityPanel|fetchMilkTeaActivity/);
   assert.match(serviceSource, /normalizeStarActivityTree|normalizeStarRuleData/);
   assert.doesNotMatch(routeSource, /admin-helu-activity-routes|admin-nangua-activity-routes/);
   assert.doesNotMatch(providerSource, /getStarActivity|claimStarRecordRewards|getQixiActivity|getActivityShop/);

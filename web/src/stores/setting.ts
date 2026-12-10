@@ -1,7 +1,29 @@
+import type { RequestPolicy } from '@/utils/request-policy'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import api from '@/api'
 import { useAccountStore } from '@/stores/account'
+import { defaultRequestPolicy } from '@/utils/request-policy'
+
+export interface MilkTeaSeedPolicy {
+  targetSeedIds: number[]
+  targetStock: number
+  coinReserve: string
+  coinDailyLimit: string
+  ticketReserve: string
+  ticketDailyLimit: string
+}
+export interface MilkTeaHirePolicy {
+  durationId: number
+  ticketDailyLimit: string
+  ticketReserve: string
+}
+
+export type SellFruitScope = 'normal' | 'golden' | 'both'
+
+export function normalizeSellFruitScope(value: unknown): SellFruitScope {
+  return value === 'golden' || value === 'both' ? value : 'normal'
+}
 
 export interface AutomationConfig {
   farm?: boolean
@@ -10,8 +32,21 @@ export interface AutomationConfig {
   farm_push?: boolean
   land_upgrade?: boolean
   friend?: boolean
+  dog_auto_feed?: boolean
   task?: boolean
+  milk_tea_auto_rewards?: boolean
+  milk_tea_auto_seeds?: boolean
+  milk_tea_auto_work?: boolean
+  milk_tea_auto_upgrade?: boolean
+  milk_tea_auto_craft?: boolean
+  milk_tea_auto_hire?: boolean
+  milk_tea_auto_open?: boolean
+  milk_tea_auto_boost?: boolean
+  milk_tea_hire_policy?: MilkTeaHirePolicy
+  milk_tea_work_interaction_type?: number
+  milk_tea_seed_policy?: MilkTeaSeedPolicy
   sell?: boolean
+  sell_fruit_scope?: SellFruitScope
   fertilizer_gift?: boolean
   fertilizer_buy_organic?: boolean
   fertilizer_buy_normal?: boolean
@@ -60,6 +95,7 @@ export interface FriendQuietHoursConfig {
 export interface KickoutReloginConfig {
   delayMinutes?: number
   validUntil?: string
+  maxAttempts?: number
 }
 
 export interface OfflineConfig {
@@ -93,12 +129,17 @@ export interface AutoCodeRefreshConfig {
   intervalMinutes: number
 }
 
+export type { RequestPolicy } from '@/utils/request-policy'
+
 export interface SettingsState {
+  requestPolicy: RequestPolicy
   plantingStrategy: string
   preferredSeedId: number
   prioritize2x2Crops: boolean
   bagSeedPriority: number[]
   bagSeedKnownIds: number[]
+  bagSeedSkip: number[]
+  shopWhenBagSeedsSkipped: boolean
   bagSeedFallbackStrategy: string
   autoAcceptFriendMinLevel: number
   intervals: IntervalsConfig
@@ -150,6 +191,7 @@ function createDefaultKickoutRelogin(): KickoutReloginConfig {
   return {
     delayMinutes: 0,
     validUntil: '',
+    maxAttempts: 0,
   }
 }
 
@@ -167,9 +209,12 @@ export const useSettingStore = defineStore('setting', () => {
     prioritize2x2Crops: false,
     bagSeedPriority: [],
     bagSeedKnownIds: [],
+    bagSeedSkip: [],
+    shopWhenBagSeedsSkipped: false,
     bagSeedFallbackStrategy: 'level',
     autoAcceptFriendMinLevel: 0,
     intervals: {},
+    requestPolicy: defaultRequestPolicy(),
     friendQuietHours: { enabled: false, start: '23:00', end: '07:00', minSleepMinutes: 1, maxSleepMinutes: 120, wakeBeforeMinutes: 66, watchlistWakeBeforeMinutes: 122, pauseUntil: '', idleProtectionEnabled: false },
     kickoutRelogin: createDefaultKickoutRelogin(),
     automation: {},
@@ -203,9 +248,12 @@ export const useSettingStore = defineStore('setting', () => {
       prioritize2x2Crops: false,
       bagSeedPriority: [],
       bagSeedKnownIds: [],
+      bagSeedSkip: [],
+      shopWhenBagSeedsSkipped: false,
       bagSeedFallbackStrategy: 'level',
       autoAcceptFriendMinLevel: 0,
       intervals: {},
+      requestPolicy: defaultRequestPolicy(),
       friendQuietHours: { enabled: false, start: '23:00', end: '07:00', minSleepMinutes: 1, maxSleepMinutes: 120, wakeBeforeMinutes: 66, watchlistWakeBeforeMinutes: 122, pauseUntil: '', idleProtectionEnabled: false },
       kickoutRelogin: createDefaultKickoutRelogin(),
       automation: {},
@@ -244,6 +292,7 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.preferredSeedId = d.preferredSeedId || d.preferredSeed || 0
         settings.value.prioritize2x2Crops = d.prioritize2x2Crops === true
         settings.value.intervals = d.intervals || {}
+        settings.value.requestPolicy = { ...defaultRequestPolicy(), ...(d.requestPolicy || {}) }
         settings.value.friendQuietHours = {
           enabled: false,
           start: '23:00',
@@ -280,6 +329,8 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.goldenBugRoundLimit = d.goldenBugRoundLimit ?? 24
         settings.value.bagSeedPriority = d.bagSeedPriority ?? []
         settings.value.bagSeedKnownIds = d.bagSeedKnownIds ?? []
+        settings.value.bagSeedSkip = d.bagSeedSkip ?? []
+        settings.value.shopWhenBagSeedsSkipped = d.shopWhenBagSeedsSkipped ?? false
         settings.value.bagSeedFallbackStrategy = d.bagSeedFallbackStrategy ?? 'level'
       }
     }
@@ -289,50 +340,86 @@ export const useSettingStore = defineStore('setting', () => {
     }
   }
 
-  async function saveSettings(accountId: string, newSettings: any) {
+  async function saveSettings(accountId: string, newSettings: any, isStillActive: () => boolean = () => true) {
     if (!accountId)
       return { ok: false, error: '未选择账号' }
+    // Freeze the user's complete authorization at the save click. Editing the
+    // form while the first request is pending must not authorize unsaved policy.
+    const settingsSnapshot = JSON.parse(JSON.stringify(newSettings))
+    const automationSnapshot = settingsSnapshot.automation || null
+    const requestId = ++fetchRequestId
     loading.value = true
+    const accountRequest = {
+      headers: { 'x-account-id': accountId },
+      transformRequest: [(body: unknown, headers: Record<string, string>) => {
+        if (requestId !== fetchRequestId || !isCurrentAccount(accountId) || !isStillActive())
+          throw Object.assign(new Error('账号或设置页面已变化，已取消尚未发送的保存'), { code: 'ERR_CANCELED' })
+        headers['x-account-id'] = accountId
+        headers['Content-Type'] = 'application/json'
+        return JSON.stringify(body)
+      }],
+    }
     try {
       const settingsPayload = {
-        plantingStrategy: newSettings.plantingStrategy,
-        preferredSeedId: newSettings.preferredSeedId,
-        prioritize2x2Crops: newSettings.prioritize2x2Crops === true,
-        bagSeedPriority: newSettings.bagSeedPriority ?? [],
-        bagSeedKnownIds: newSettings.bagSeedKnownIds ?? [],
-        bagSeedFallbackStrategy: newSettings.bagSeedFallbackStrategy ?? 'level',
-        autoAcceptFriendMinLevel: newSettings.autoAcceptFriendMinLevel ?? 0,
-        autoCodeRefresh: newSettings.autoCodeRefresh,
-        intervals: newSettings.intervals,
-        friendQuietHours: newSettings.friendQuietHours,
-        kickoutRelogin: newSettings.kickoutRelogin,
-        stealDelaySeconds: newSettings.stealDelaySeconds ?? 0,
-        plantOrderRandom: newSettings.plantOrderRandom ?? false,
-        plantDelaySeconds: newSettings.plantDelaySeconds ?? 0,
-        fertilizerBuyOrganicCount: newSettings.fertilizerBuyOrganicCount ?? 10,
-        fertilizerBuyOrganicThresholdHours: newSettings.fertilizerBuyOrganicThresholdHours ?? 10,
-        fertilizerBuyNormalCount: newSettings.fertilizerBuyNormalCount ?? 10,
-        fertilizerBuyNormalThresholdHours: newSettings.fertilizerBuyNormalThresholdHours ?? 10,
-        fertilizerBuyCheckIntervalMinutes: newSettings.fertilizerBuyCheckIntervalMinutes ?? 30,
-        goldenBugKeepCount: newSettings.goldenBugKeepCount ?? 0,
-        goldenBugRoundLimit: newSettings.goldenBugRoundLimit ?? 24,
+        plantingStrategy: settingsSnapshot.plantingStrategy,
+        preferredSeedId: settingsSnapshot.preferredSeedId,
+        prioritize2x2Crops: settingsSnapshot.prioritize2x2Crops === true,
+        bagSeedPriority: settingsSnapshot.bagSeedPriority ?? [],
+        bagSeedKnownIds: settingsSnapshot.bagSeedKnownIds ?? [],
+        bagSeedSkip: settingsSnapshot.bagSeedSkip ?? [],
+        shopWhenBagSeedsSkipped: settingsSnapshot.shopWhenBagSeedsSkipped ?? false,
+        bagSeedFallbackStrategy: settingsSnapshot.bagSeedFallbackStrategy ?? 'level',
+        autoAcceptFriendMinLevel: settingsSnapshot.autoAcceptFriendMinLevel ?? 0,
+        autoCodeRefresh: settingsSnapshot.autoCodeRefresh,
+        requestPolicy: settingsSnapshot.requestPolicy,
+        intervals: settingsSnapshot.intervals,
+        friendQuietHours: settingsSnapshot.friendQuietHours,
+        kickoutRelogin: settingsSnapshot.kickoutRelogin,
+        stealDelaySeconds: settingsSnapshot.stealDelaySeconds ?? 0,
+        plantOrderRandom: settingsSnapshot.plantOrderRandom ?? false,
+        plantDelaySeconds: settingsSnapshot.plantDelaySeconds ?? 0,
+        fertilizerBuyOrganicCount: settingsSnapshot.fertilizerBuyOrganicCount ?? 10,
+        fertilizerBuyOrganicThresholdHours: settingsSnapshot.fertilizerBuyOrganicThresholdHours ?? 10,
+        fertilizerBuyNormalCount: settingsSnapshot.fertilizerBuyNormalCount ?? 10,
+        fertilizerBuyNormalThresholdHours: settingsSnapshot.fertilizerBuyNormalThresholdHours ?? 10,
+        fertilizerBuyCheckIntervalMinutes: settingsSnapshot.fertilizerBuyCheckIntervalMinutes ?? 30,
+        goldenBugKeepCount: settingsSnapshot.goldenBugKeepCount ?? 0,
+        goldenBugRoundLimit: settingsSnapshot.goldenBugRoundLimit ?? 24,
       }
 
-      await api.post('/api/settings/save', settingsPayload, {
-        headers: { 'x-account-id': accountId },
-      })
+      const settingsResult = await api.post('/api/settings/save', settingsPayload, accountRequest)
 
-      if (newSettings.automation) {
-        await api.post('/api/automation', newSettings.automation, {
-          headers: { 'x-account-id': accountId },
-        })
+      if (settingsResult.data?.ok !== true)
+        return { ok: false, error: settingsResult.data?.error || '设置保存失败' }
+      if (!isCurrentAccount(accountId) || !isStillActive())
+        return { ok: false, error: '账号已切换，请在原账号核对已提交设置' }
+
+      if (automationSnapshot) {
+        const automationPayload = Object.fromEntries(
+          Object.entries(automationSnapshot).filter(([key]) => !key.startsWith('milk_tea_')),
+        )
+        if (automationPayload.sell !== undefined && automationPayload.sell_fruit_scope !== undefined) {
+          const { sell, sell_fruit_scope: scope } = automationPayload
+          delete automationPayload.sell
+          delete automationPayload.sell_fruit_scope
+          automationPayload.sell_fruit_control = {
+            sell: sell === true,
+            sell_fruit_scope: normalizeSellFruitScope(scope),
+          }
+        }
+        const automationResult = await api.post('/api/automation', automationPayload, accountRequest)
+        if (automationResult.data?.ok !== true)
+          return { ok: false, error: automationResult.data?.error || '自动控制保存失败' }
       }
 
+      if (!isCurrentAccount(accountId) || !isStillActive())
+        return { ok: false, error: '账号已切换，请在原账号核对已提交设置' }
       await fetchSettings(accountId)
       return { ok: true }
     }
     finally {
-      loading.value = false
+      if (requestId === fetchRequestId)
+        loading.value = false
     }
   }
 

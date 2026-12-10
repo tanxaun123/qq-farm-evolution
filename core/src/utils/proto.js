@@ -26,13 +26,35 @@ const types = {};
 let loadPromise = null;
 let loadError = null;
 
+// protobufjs 8.2+ drops explicitly transmitted proto3 scalar defaults unless
+// presence is explicit. Our partial notifications distinguish an omitted field
+// from a transmitted 0/false (balances, fertilizer quota and friend presence).
+// Set the public field option before Root.load resolves and caches features;
+// filling defaults after decoding would erase that distinction.
+class PresenceRoot extends protobuf.Root {
+    resolveAll() {
+        const preservePresence = (node) => {
+            for (const field of node.fieldsArray || []) {
+                if (!field.repeated && !field.map) {
+                    field.setOption('features.field_presence', 'EXPLICIT', true);
+                }
+            }
+            for (const nested of node.nestedArray || []) preservePresence(nested);
+        };
+        preservePresence(this);
+        return super.resolveAll();
+    }
+}
+
 /** 真实执行一次加载：成功后才发布 root 并原地填充 types；任何失败整体抛出。 */
 async function performLoad() {
     const resolved = Object.create(null);
-    const newRoot = new protobuf.Root();
+    const newRoot = new PresenceRoot();
     await newRoot.load([
         getResourcePath('proto', 'game.proto'),
         getResourcePath('proto', 'userpb.proto'),
+        getResourcePath('proto', 'player-login.proto'),
+        getResourcePath('proto', 'globalscenepb.proto'),
         getResourcePath('proto', 'plantpb.proto'),
         getResourcePath('proto', 'corepb.proto'),
         getResourcePath('proto', 'shoppb.proto'),
@@ -50,9 +72,11 @@ async function performLoad() {
         getResourcePath('proto', 'interactpb.proto'),
         getResourcePath('proto', 'dogpb.proto'),
         getResourcePath('proto', 'activitypb.proto'),
+        getResourcePath('proto', 'sweet-potato-trade.proto'),
         getResourcePath('proto', 'pet-diary.proto'),
         getResourcePath('proto', 'mysteryshoppb.proto'),
         getResourcePath('proto', 'milk-tea.proto'),
+        getResourcePath('proto', 'solar-calendar.proto'),
         getResourcePath('proto', 'acepb.proto'),
         getResourcePath('proto', 'careerpb.proto'),
     ], { keepCase: true });
@@ -65,6 +89,10 @@ async function performLoad() {
     // 用户
     resolved.LoginRequest = newRoot.lookupType('gamepb.userpb.LoginRequest');
     resolved.LoginReply = newRoot.lookupType('gamepb.userpb.LoginReply');
+    resolved.PlayerLoginRequest = newRoot.lookupType('gamepb.userpb.PlayerLoginRequest');
+    resolved.PlayerLoginReply = newRoot.lookupType('gamepb.userpb.PlayerLoginReply');
+    resolved.PlayerSceneLoginRequest = newRoot.lookupType('gamepb.globalscenepb.PlayerSceneLoginRequest');
+    resolved.PlayerSceneLoginReply = newRoot.lookupType('gamepb.globalscenepb.PlayerSceneLoginReply');
     resolved.HeartbeatRequest = newRoot.lookupType('gamepb.userpb.HeartbeatRequest');
     resolved.HeartbeatReply = newRoot.lookupType('gamepb.userpb.HeartbeatReply');
     resolved.BatchBasicInfoRequest = newRoot.lookupType('gamepb.userpb.BatchBasicInfoRequest');
@@ -164,6 +192,10 @@ async function performLoad() {
     resolved.CoreItem = newRoot.lookupType('corepb.Item');
 
     // 活动
+    for (const method of ['GetSolarTermsV2', 'ClaimSolarTermsV2', 'AnswerSolarTerms', 'ClaimSolarSeason']) {
+        resolved[`${method}Request`] = newRoot.lookupType(`gamepb.solartermspb.${method}Request`);
+        resolved[`${method}Reply`] = newRoot.lookupType(`gamepb.solartermspb.${method}Reply`);
+    }
     resolved.ActivityGetGroupRequest = newRoot.lookupType('gamepb.activitypb.GetGroupRequest');
     resolved.ActivityGetGroupReply = newRoot.lookupType('gamepb.activitypb.GetGroupReply');
     resolved.ActivityOperateRequest = newRoot.lookupType('gamepb.activitypb.OperateRequest');
@@ -217,6 +249,8 @@ async function performLoad() {
     resolved.VisitLeaveRequest = newRoot.lookupType('gamepb.visitpb.LeaveRequest');
     resolved.VisitLeaveReply = newRoot.lookupType('gamepb.visitpb.LeaveReply');
     resolved.BriefDogInfo = newRoot.lookupType('gamepb.visitpb.BriefDogInfo');
+    resolved.AddFoodRequest = newRoot.lookupType('gamepb.dogpb.AddFoodRequest');
+    resolved.AddFoodReply = newRoot.lookupType('gamepb.dogpb.AddFoodReply');
     resolved.GetDogInfoRequest = newRoot.lookupType('gamepb.dogpb.GetDogInfoRequest');
     resolved.GetDogInfoReply = newRoot.lookupType('gamepb.dogpb.GetDogInfoReply');
     resolved.ClaimSkillGiftsRequest = newRoot.lookupType('gamepb.dogpb.ClaimSkillGiftsRequest');
@@ -235,6 +269,8 @@ async function performLoad() {
     resolved.ClaimDailyRewardReply = newRoot.lookupType('gamepb.taskpb.ClaimDailyRewardReply');
 
     // 邮箱
+    resolved.ReadEmailRequest = newRoot.lookupType('gamepb.emailpb.ReadEmailRequest');
+    resolved.ReadEmailReply = newRoot.lookupType('gamepb.emailpb.ReadEmailReply');
     resolved.GetEmailListRequest = newRoot.lookupType('gamepb.emailpb.GetEmailListRequest');
     resolved.GetEmailListReply = newRoot.lookupType('gamepb.emailpb.GetEmailListReply');
     resolved.ClaimEmailRequest = newRoot.lookupType('gamepb.emailpb.ClaimEmailRequest');

@@ -39,8 +39,7 @@ const staticItemImageMap = new Map([
 ]);
 
 // 上面这几项的图标是官方"通用种子图"，不是道具的官方专属图。
-// 专属 PNG 经主 Agent 核验并同轮发布后，应删除对应回退行——这个集合就是自进化闭环的
-// 可度量信号（非空 = 仍有图标缺口）。
+// 专属 PNG 核验并随版本发布后删除对应回退行；非空集合表示仍有图标缺口。
 const genericFallbackItemIds = new Set([29004, 20522, 20523]);
 
 // 变异效果配置
@@ -128,14 +127,20 @@ function loadConfigs() {
         const itemInfoPath = path.join(basePath, 'ItemInfo.json');
         if (fs.existsSync(itemInfoPath)) {
             itemInfoConfig = JSON.parse(fs.readFileSync(itemInfoPath, 'utf8'));
+            const catalogAuditPath = path.join(basePath, 'client-item-catalog-audit.json');
+            const catalogOnlyIds = new Set(fs.existsSync(catalogAuditPath)
+                ? JSON.parse(fs.readFileSync(catalogAuditPath, 'utf8')).addedItemIds
+                : []);
             itemInfoMap.clear();
             seedItemMap.clear();
             for (const item of itemInfoConfig) {
                 const itemId = Number(item && item.id) || 0;
                 if (itemId <= 0 || isInvalidSeedId(itemId)) continue;
-                itemInfoMap.set(itemId, item);
+                // The client catalog adds names and images. Bag actions need separate gameplay evidence.
+                const catalogOnly = catalogOnlyIds.has(itemId);
+                itemInfoMap.set(itemId, catalogOnly ? { ...item, catalogOnly: true } : item);
                 // type === 5 表示种子物品
-                if (Number(item.type) === 5) {
+                if (Number(item.type) === 5 && !catalogOnly) {
                     seedItemMap.set(itemId, item);
                 }
             }

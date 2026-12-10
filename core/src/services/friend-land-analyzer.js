@@ -1,3 +1,20 @@
+
+// Persistent-session async operation tracking.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getFriendDogInfo = require('./business-state').wrapBusinessFunction('services/friend-land-analyzer.js:getFriendDogInfo', getFriendDogInfo);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  batchGetFriendDogInfo = require('./business-state').wrapBusinessFunction('services/friend-land-analyzer.js:batchGetFriendDogInfo', batchGetFriendDogInfo);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getFriendsList = require('./business-state').wrapBusinessFunction('services/friend-land-analyzer.js:getFriendsList', getFriendsList);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  fetchFriendsListOnce = require('./business-state').wrapBusinessFunction('services/friend-land-analyzer.js:fetchFriendsListOnce', fetchFriendsListOnce);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  fetchFriendsDogInfo = require('./business-state').wrapBusinessFunction('services/friend-land-analyzer.js:fetchFriendsDogInfo', fetchFriendsDogInfo);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getFriendLandsDetail = require('./business-state').wrapBusinessFunction('services/friend-land-analyzer.js:getFriendLandsDetail', getFriendLandsDetail);
+}
+const Long = require('long');
 const { PlantPhase, PHASE_NAMES } = require('../config/config');
 const {
   getPlantName,
@@ -23,6 +40,7 @@ const {
 const { getUserState } = require('../utils/network');
 const {
   getPlantBlacklist,
+  getStealDelaySeconds,
   getFriendBlacklist,
   readFriendDogInfoCache,
   writeFriendDogInfoCache,
@@ -53,6 +71,8 @@ const GOLDEN_BUG_SOCIAL_TYPE = 2;
  */
 function analyzeFriendLands(lands, myGid, friendName = '', options = {}) {
   const { plantBlacklist = null } = options;
+  const delay = options.automaticSteal ? getStealDelaySeconds(options.accountId) : 0;
+  const serverNow = delay ? getServerTimeSec() : 0;
   const result = {
     stealable: [],
     stealableInfo: [],
@@ -113,6 +133,16 @@ function analyzeFriendLands(lands, myGid, friendName = '', options = {}) {
         // Respect plant blacklist
         if (plantBlacklist && seedId > 0 && plantBlacklist.includes(seedId)) continue;
 
+        if (delay > 0) {
+          const matureAt = toTimeSec(currentPhase.begin_time);
+          if (!(matureAt > 0)) continue;
+          const remaining = matureAt + delay - serverNow;
+          if (remaining > 0) {
+            const due = Date.now() + remaining * 1000;
+            result.nextStealAt = Math.min(result.nextStealAt ?? due, due);
+            continue;
+          }
+        }
         result.stealable.push(landId);
         result.stealableInfo.push({ landId, plantId, name: plantName });
       }
@@ -313,9 +343,9 @@ function mergeRipeSnapshotsIntoFriends(friends) {
  * Filters out fake NPCs (name "小小农夫" with level 1).
  *
  * 并发（含强制刷新）共享同代在途读取；读取失败释放在途引用并返回空数组，
- * 不缓存失败结果、不自动重试——下一次显式请求可再次发起。
+ * 不缓存失败结果、不自动重试。throwOnError 用于必须区分名单为空和查询失败的调用方。
  */
-async function getFriendsList(forceRefresh = false) {
+async function getFriendsList(forceRefresh = false, { throwOnError = false } = {}) {
   try {
     if (!forceRefresh && friendsListCache) {
       friendsListCache = mergeRipeSnapshotsIntoFriends(friendsListCache);
@@ -344,6 +374,7 @@ async function getFriendsList(forceRefresh = false) {
       }
     }
   } catch (err) {
+    if (throwOnError) throw err;
     log('好友', `获取好友列表失败: ${err.message}`, {
       module: 'friend',
       event: '获取好友列表',
@@ -354,12 +385,21 @@ async function getFriendsList(forceRefresh = false) {
   }
 }
 
+function normalizeLastLoginAt(value, now) {
+  const timestamp = Long.isLong(value) ? value.toNumber() : value;
+  if (!Number.isSafeInteger(timestamp) || timestamp < 1_000_000_000) return null;
+  // Ignore implausibly short epoch values rather than treating them as old logins.
+  const at = timestamp < 100_000_000_000 ? timestamp * 1000 : timestamp;
+  return at <= now ? at : null;
+}
+
 /** 实际读取好友列表；只有代次未变时才回填缓存（失败不缓存，无自动重试）。 */
 async function fetchFriendsListOnce(forceRefresh) {
   const generation = friendsListGeneration;
   const { getAllFriends } = require('./friend-api');
   const allFriendsReply = await getAllFriends(forceRefresh);
   const rawFriends = allFriendsReply.game_friends || [];
+  const now = Date.now();
   const userState = getUserState();
   const accountId = process.env.FARM_ACCOUNT_ID || '';
   const dogInfoCache = accountId ? readFriendDogInfoCache(accountId) : null;
@@ -380,12 +420,20 @@ async function fetchFriendsListOnce(forceRefresh) {
     .map(friend => {
       const gid = toNum(friend.gid);
       const cachedDog = dogInfoCache && dogInfoCache[gid] ? dogInfoCache[gid] : null;
+      const ranch = friend.big_farm_status;
       return {
         gid,
         name: friend.remark || friend.name || `GID:${gid}`,
         avatarUrl: String(friend.avatar_url || '').trim(),
         level: toNum(friend.level),
         gold: toNum(friend.gold),
+        lastLoginAt: normalizeLastLoginAt(friend.last_login, now),
+        ...(ranch && {
+          ranchSummary: {
+            canSteal: Object.hasOwn(ranch, 'can_steal') ? ranch.can_steal === true : null,
+            canHelp: Object.hasOwn(ranch, 'can_help') ? ranch.can_help === true : null,
+          },
+        }),
         dogId: cachedDog ? cachedDog.dogId : 0,
         dogName: cachedDog ? cachedDog.dogName : '',
         plant: (() => {
@@ -436,6 +484,7 @@ async function fetchFriendsListOnce(forceRefresh) {
  * Caches guard dog (护主犬, id=90021) info locally.
  */
 async function fetchFriendsDogInfo() {
+  const generation = friendsListGeneration;
   const accountId = process.env.FARM_ACCOUNT_ID || '';
   let friends = friendsListCache;
 
@@ -470,22 +519,22 @@ async function fetchFriendsDogInfo() {
     }
   }
 
-  // 走统一替换入口而不是直接赋值：狗信息合并写缓存也按外部替换处理
-  // （代次 +1），否则并发在途的面板列表读取完成后会用无狗信息的结果
-  // 覆盖这份已合并狗信息的缓存
-  setFriendsListCache(friends);
+  // 删除或清除名单发生后，旧狗信息不能写回旧名单。
+  if (generation === friendsListGeneration) {
+    setFriendsListCache(friends);
 
-  // Persist guard dog info to disk cache
-  if (accountId && Object.keys(guardDogFriends).length > 0) {
-    writeFriendDogInfoCache(accountId, guardDogFriends);
-    log('好友',
-      `已保存 ${Object.keys(guardDogFriends).length} 个护主犬好友信息到本地缓存`,
-      {
-        module: 'friend',
-        event: '保存护主犬好友缓存',
-        count: Object.keys(guardDogFriends).length,
-      }
-    );
+    // Persist guard dog info to disk cache
+    if (accountId && Object.keys(guardDogFriends).length > 0) {
+      writeFriendDogInfoCache(accountId, guardDogFriends);
+      log('好友',
+        `已保存 ${Object.keys(guardDogFriends).length} 个护主犬好友信息到本地缓存`,
+        {
+          module: 'friend',
+          event: '保存护主犬好友缓存',
+          count: Object.keys(guardDogFriends).length,
+        }
+      );
+    }
   }
 
   const guardDogCount = friends.filter(f => f.dogId === 90021).length;
@@ -707,6 +756,10 @@ function setFriendsListCache(cache) {
   friendsListGeneration += 1;
 }
 
+function removeFriendFromListCache(gid) {
+  setFriendsListCache(friendsListCache?.filter(friend => Number(friend.gid) !== gid) ?? null);
+}
+
 // ===== Exports =====
 module.exports = {
   analyzeFriendLands,
@@ -716,5 +769,18 @@ module.exports = {
   fetchFriendsDogInfo,
   getFriendLandsDetail,
   getFriendsListCache,
+  removeFriendFromListCache,
   setFriendsListCache,
 };
+
+// Persistent-session data capsule. No handles, functions or in-flight work.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  const { registerDataState } = require('./business-state');
+  registerDataState('services/friend-land-analyzer.js', () => ({ friendsListCache, friendsListGeneration }), value => {
+      // Older business sessions did not include login timestamps in their cached roster.
+      const cache = value.friendsListCache;
+      friendsListCache = Array.isArray(cache) && cache.every(friend => friend && Object.hasOwn(friend, 'lastLoginAt'))
+        ? cache : null;
+      friendsListGeneration = value.friendsListGeneration;
+  }, { idle: () => !friendsListInFlight, });
+}

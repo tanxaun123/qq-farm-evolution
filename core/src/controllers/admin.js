@@ -3,8 +3,7 @@
  * QQ Farm Automation Bot - 管理面板服务器
  *
  * 提供 Express + Socket.IO 管理面板后端：
- * - 用户认证（登录/注册/密码修改/密码重置）
- * - 卡密管理（创建/查询/续费/领取记录）
+ * - 所有者登录与密码修改
  * - 账号管理（增删改查/启动停止/备注）
  * - 农场操作（种植/施肥/铲除/收获）
  * - 好友管理（列表/操作/拉黑）
@@ -32,12 +31,12 @@ const { registerAdminActivityRoutes } = require("./admin-activity-routes");
 const {
   registerAdminAccountRuntimeRoutes,
 } = require("./admin-account-runtime-routes");
-const { registerAdminAccountRoutes } = require("./admin-account-routes");
+const { registerAdminAccountRoutes, registerHarvestLinkRoutes } = require("./admin-account-routes");
 const { registerAdminAnalyticsRoutes } = require("./admin-analytics-routes");
 const { createAdminAccountAccess } = require("./admin-account-access");
 const { registerAdminAuthRoutes } = require("./admin-auth-routes");
+const { registerMengkaNtBridge } = require("./mengka-nt-bridge");
 const { registerAdminBagRoutes } = require("./admin-bag-routes");
-const { registerAdminCardRoutes } = require("./admin-card-routes");
 const { registerAdminCareerRoutes } = require("./admin-career-routes");
 const { registerAdminCaptureRoutes, setEmbeddedCapture } = require("./admin-capture-routes");
 const { createCaptureCore } = require("../capture/index");
@@ -56,6 +55,7 @@ const {
 } = require("./admin-plant-blacklist-routes");
 const { registerAdminProxyRoutes } = require("./admin-proxy-routes");
 const { registerAdminPublicInfoRoutes } = require("./admin-public-info-routes");
+const { registerAdminQqLoginRoutes } = require("./admin-qq-login-routes");
 const { registerAdminQrLoginRoutes } = require("./admin-qr-login-routes");
 const { createAdminRouteHelpers } = require("./admin-route-helpers");
 const { registerAdminSettingsRoutes } = require("./admin-settings-routes");
@@ -63,7 +63,6 @@ const { registerAdminShopRoutes } = require("./admin-shop-routes");
 const { createAdminSessionManager } = require("./admin-session-manager");
 const { registerAdminSuperAdminRoutes } = require("./admin-super-admin-routes");
 const { registerAdminSystemRoutes } = require("./admin-system-routes");
-const { registerAdminUserRoutes } = require("./admin-user-routes");
 const {
   registerAdminWxLoginReminderRoutes,
   registerWxLoginQrImageRoute,
@@ -80,22 +79,14 @@ const PUBLIC_API_PATHS = new Set([
   "/login",
   "/qr/create",
   "/qr/check",
-  "/card-claim/status",
-  "/card-claim/claim",
   "/game-version",
   "/public/login-links",
-  "/user-count",
   "/super-admin-announcement",
   "/super-admin-announcement/verify",
   "/changelog",
-  "/public/renew",
-  "/public/reset-password/verify",
-  "/public/reset-password/confirm",
   "/health",
 ]);
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
-const ONE_MINUTE_MS = 60 * 1000;
-const LOG_SNAPSHOT_LIMIT = 100;
 const HTTP_REQUEST_TIMEOUT_MS = 120 * 1000;
 const HTTP_HEADERS_TIMEOUT_MS = 16 * 1000;
 const HTTP_KEEP_ALIVE_TIMEOUT_MS = 5 * 1000;
@@ -284,10 +275,6 @@ function leaveAccountRooms(socket) {
   }
 }
 
-function hasElevatedAdminRole(session) {
-  return session.role === "admin" || session.role === "super_admin";
-}
-
 function getSocketHandshakeToken(socket) {
   const authToken =
     socket.handshake.auth && socket.handshake.auth.token
@@ -334,6 +321,7 @@ function startAdminServer(dataProvider) {
   app = express();
   app.set("trust proxy", true);
   app.use(express.json({ limit: "256kb" }));
+  registerMengkaNtBridge(app);
 
   const adminSessionManager = createAdminSessionManager({
     logger: adminLogger,
@@ -345,10 +333,10 @@ function startAdminServer(dataProvider) {
     getSession: getAdminSession,
     hasToken: hasAdminToken,
     invalidateAdminSessionAndDisconnect,
-    invalidateAdminSessions,
     requireAdminToken,
-    updateAdminSessions,
   } = adminSessionManager;
+
+  const getSocketSession = socket => getAdminSession(socket.data.adminToken);
 
   app.use(createFeedbackMiddleware({ hasAdminToken }));
   registerAdminFeedbackRoutes({ app, requireAdminToken });
@@ -374,8 +362,6 @@ function startAdminServer(dataProvider) {
   });
   const {
     checkAccountLimit,
-    checkAccountLimitInterval,
-    getAdminUserMutationError,
     requireAdminRole,
     requireDangerConfirmation,
     requireSuperAdminRole,
@@ -405,7 +391,6 @@ function startAdminServer(dataProvider) {
   );
   app.use("/login-assets", (req, res) => res.sendStatus(404));
   setInterval(cleanupInvalidAdminSessions, FIVE_MINUTES_MS);
-  setInterval(checkAccountLimitInterval, ONE_MINUTE_MS);
 
   registerAdminAuthRoutes({
     app,
@@ -413,13 +398,13 @@ function startAdminServer(dataProvider) {
     userStore,
     requireAdminToken,
     createAdminSession,
-    updateAdminSessions,
   });
   registerHealthRoute(app);
   // 二维码图片能力令牌是唯一需要在认证门前注册的只读端点（Bark 内嵌图）。
   registerWxLoginQrImageRoute(app);
   registerAuthGate(app, requireAdminToken);
   registerRequestTimeoutGuard(app);
+  registerAdminQqLoginRoutes({ app, requireAdminToken });
   registerAdminPublicInfoRoutes({
     app,
     provider,
@@ -553,26 +538,6 @@ function startAdminServer(dataProvider) {
     canAccessAccount,
     resolveAccountReference,
   });
-  registerAdminCardRoutes({
-    app,
-    requireAdminToken,
-    requireAdminRole,
-    requireDangerConfirmation,
-    userStore,
-    adminLogger,
-  });
-  registerAdminUserRoutes({
-    app,
-    requireAdminToken,
-    requireAdminRole,
-    requireSuperAdminRole,
-    requireDangerConfirmation,
-    getAdminUserMutationError,
-    userStore,
-    adminLogger,
-    invalidateAdminSessions,
-    updateAdminSessions,
-  });
   registerAdminCurrentUserRoutes({
     app,
     requireAdminToken,
@@ -580,10 +545,11 @@ function startAdminServer(dataProvider) {
     userStore,
     store,
   });
-  registerAdminAccountRoutes({
+  const emitLogSnapshots = registerAdminAccountRoutes({
     app,
     provider,
     getIo: () => io,
+    getSocketSession,
     addOrUpdateAccount,
     deleteAccount,
     findAccountByRef,
@@ -592,11 +558,14 @@ function startAdminServer(dataProvider) {
     resolveAccountReference,
     canAccessAccount,
     getAccessibleAccountIdsFromRequest,
+    getAccessibleAccountIdsForUser,
     userStore,
     sendProviderError,
     store,
     updateRuntimeConfig,
   });
+  registerHarvestLinkRoutes({ app, store, canAccessAccount });
+  require("./admin-scheduled-ripen-routes").registerScheduledRipenRoutes({ app, provider, canAccessAccount });
   registerAdminQrLoginRoutes({ app });
   registerAdminWxLoginReminderRoutes({
     app,
@@ -623,22 +592,22 @@ function startAdminServer(dataProvider) {
       rawAccountRef && rawAccountRef !== "all"
         ? resolveAccountReference(rawAccountRef)
         : "";
-    const token = socket.data.adminToken;
-    const session = token ? getAdminSession(token) : null;
+    const currentUser = getSocketSession(socket);
+    if (!currentUser) {
+      leaveAccountRooms(socket);
+      delete socket.data.accountId;
+      return;
+    }
 
-    if (accountId && session && !hasElevatedAdminRole(session)) {
-      const accounts = getAccountsForUser();
-      const account = accounts.find((item) => item.id === accountId);
-      if (!account || account.username !== session.username) {
-        socket.emit("subscribed", {
-          accountId: "all",
-          error: "无权访问此账号",
-        });
-        leaveAccountRooms(socket);
-        socket.join("account:all");
-        socket.data.accountId = "";
-        return;
-      }
+    if (accountId && !canAccessAccount({ currentUser }, accountId)) {
+      socket.emit("subscribed", {
+        accountId: "all",
+        error: "无权访问此账号",
+      });
+      leaveAccountRooms(socket);
+      socket.join("account:all");
+      socket.data.accountId = "";
+      return;
     }
 
     leaveAccountRooms(socket);
@@ -655,7 +624,6 @@ function startAdminServer(dataProvider) {
 
     try {
       const subscribedAccountId = socket.data.accountId || "";
-      const socketUser = socket.data.user;
       if (
         subscribedAccountId &&
         provider &&
@@ -667,44 +635,7 @@ function startAdminServer(dataProvider) {
           status,
         });
       }
-      if (provider && typeof provider.getLogs === "function") {
-        let logs = provider.getLogs(subscribedAccountId, {
-          limit: LOG_SNAPSHOT_LIMIT,
-        });
-        if (!Array.isArray(logs)) logs = [];
-        if (socketUser) {
-          const accessibleAccountIds = getAccessibleAccountIdsForUser(socketUser);
-          logs = logs.filter((logEntry) => {
-            const logAccountId = logEntry.accountId || logEntry.id;
-            if (!logAccountId) return true;
-            return accessibleAccountIds.includes(logAccountId);
-          });
-        }
-        socket.emit("logs:snapshot", {
-          accountId: subscribedAccountId || "all",
-          logs,
-        });
-      }
-      if (provider && typeof provider.getAccountLogs === "function") {
-        let accountLogs = provider.getAccountLogs(LOG_SNAPSHOT_LIMIT);
-        if (!Array.isArray(accountLogs)) accountLogs = [];
-        if (subscribedAccountId) {
-          accountLogs = accountLogs.filter((logEntry) => {
-            const logAccountId = String(logEntry.accountId || logEntry.id || "");
-            return logAccountId === subscribedAccountId;
-          });
-        }
-        if (socketUser) {
-          const accessibleAccountIds = getAccessibleAccountIdsForUser(socketUser);
-          accountLogs = accountLogs.filter((logEntry) => {
-            const logAccountId = logEntry.accountId || logEntry.id;
-            return accessibleAccountIds.includes(logAccountId);
-          });
-        }
-        socket.emit("account-logs:snapshot", {
-          logs: accountLogs,
-        });
-      }
+      emitLogSnapshots(socket);
     } catch {}
   };
 
@@ -737,7 +668,6 @@ function startAdminServer(dataProvider) {
       return next(new Error("Unauthorized"));
     }
     socket.data.adminToken = token;
-    socket.data.user = getAdminSession(token);
     return next();
   });
   io.on("connection", (socket) => {
