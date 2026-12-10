@@ -81,8 +81,10 @@ test('check and code timeouts abort transport and surface bounded failure; reset
     h.store.resetState(); assert.equal(h.store.status, 'idle'); assert.equal(h.store.isLoading, false);
 });
 
-function modalHarness(show = true) {
-    const intervals = []; const saves = []; const pendingCode = deferred(); let qrCount = 0; let codeCalls = 0; let codeResponder = () => pendingCode.promise;
+function modalHarness(show = true, editData = { id: 'account-a', name: 'fixture' }) {
+    const intervals = []; const saves = []; const notices = []; const emitted = []; const pendingCode = deferred();
+    let saveResponder = async () => ({ data: { ok: true, startup: { state: 'submitted', queued: true } } });
+    let qrCount = 0; let codeCalls = 0; let codeResponder = () => pendingCode.promise;
     const wx = vue.reactive({ isLoading: false, status: 'idle', uuid: show ? '' : 'other-session', qrCode: '', qrCreatedAt: 0, config: { autoAddAccount: true },
         resetState() { this.isLoading = false; this.uuid = ''; this.status = 'idle'; },
         async getQRCode() { this.uuid = `session-${++qrCount}`; this.status = 'qr_ready'; this.qrCreatedAt = Date.now(); return true; },
@@ -92,23 +94,25 @@ function modalHarness(show = true) {
         async getFarmCode() { codeCalls++; const result = await codeResponder(); this.retryable = result.definitive !== true; this.status = result.success ? 'success' : 'error'; return result; },
     });
     const filename = path.join(root, 'web/src/components/AccountModal.vue');
-    const { descriptor } = compiler.parse(fs.readFileSync(filename, 'utf8').replace('</script>', '\ndefineExpose({ activeTab, wxChecking, loading, close, retryWxCode })\n</script>'), { filename });
+    const { descriptor } = compiler.parse(fs.readFileSync(filename, 'utf8').replace('</script>', '\ndefineExpose({ activeTab, wxChecking, loading, errorMessage, close, retryWxCode })\n</script>'), { filename });
     const source = compiler.compileScript(descriptor, { id: 'wx-modal-test' }).content;
     const stub = { __esModule: true, default: {} };
     const Modal = evaluate(source, {
         vue,
         '@vueuse/core': { useIntervalFn: callback => { const interval = { callback, active: false }; intervals.push(interval); return { pause: () => { interval.active = false; }, resume: () => { interval.active = true; } }; } },
-        '@/api': { __esModule: true, default: { get: async () => ({ data: {} }), post: async (_url, body) => { saves.push(body); return { data: { ok: true } }; } } },
+        '@/api': { __esModule: true, default: { get: async () => ({ data: {} }), post: async (_url, body) => { saves.push(body); return saveResponder(); } } },
         '@/components/ui/BaseButton.vue': stub, '@/components/ui/BaseInput.vue': stub, '@/components/ui/BaseTextarea.vue': stub,
+        '@/components/MengkaNtLoginGuide.vue': stub, '@/components/QqLoginPanel.vue': stub,
+        '@/stores/toast': { useToastStore: () => ({ info: message => notices.push(message) }) },
         '@/stores/wx-login': { useWxLoginStore: () => wx }, '@/utils/gateway-url': { parseManualLoginInput: () => ({}) },
     }, { localStorage: storage }).default;
     Modal.render = () => null;
     const renderer = vue.createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode: () => null, nextSibling: () => null });
-    const props = vue.reactive({ show, initialTab: 'wx', editData: { id: 'account-a', name: 'fixture' } });
+    const props = vue.reactive({ show, initialTab: 'wx', editData });
     let instance;
-    const app = renderer.createApp({ render: () => vue.h(Modal, { ...props, ref: value => { instance = value; } }) });
+    const app = renderer.createApp({ render: () => vue.h(Modal, { ...props, onClose: () => emitted.push('close'), onSaved: id => emitted.push(id), ref: value => { instance = value; } }) });
     app.mount({});
-    return { app, props, wx, saves, pendingCode, intervals, instance: () => instance, qrCount: () => qrCount, codeCalls: () => codeCalls, setCodeResponder: fn => { codeResponder = fn; } };
+    return { app, props, wx, saves, notices, emitted, pendingCode, intervals, setSaveResponder: fn => { saveResponder = fn; }, instance: () => instance, qrCount: () => qrCount, codeCalls: () => codeCalls, setCodeResponder: fn => { codeResponder = fn; } };
 }
 
 test('real modal preserves initial wx tab and reopening same tab creates exactly one QR and resumes polling', async () => {
@@ -138,6 +142,48 @@ test('real modal saves confirmed Code with the matching QR session and selected 
         await vue.nextTick(); const poll = h.intervals[0].callback(); await vue.nextTick();
         h.pendingCode.resolve({ success: true, code: 'fixture-code' }); await poll;
         assert.equal(h.saves.length, 1); assert.equal(h.saves[0].id, 'account-a'); assert.equal(h.saves[0].wxSessionId, 'session-1');
+        assert.deepEqual(h.emitted, ['account-a', 'close']);
+        assert.match(h.notices[0], /已提交登录.*等待账号上线/);
+        assert.equal(h.codeCalls(), 1);
+    } finally { h.app.unmount(); }
+});
+
+test('refreshing the same account while exchanging the scanned QR does not close the modal or drop the save', async () => {
+    const h = modalHarness(true, { id: 'account-a', name: 'fixture', platform: 'wx', running: false });
+    try {
+        await vue.nextTick();
+        const poll = h.intervals[0].callback();
+        await vue.nextTick();
+        assert.equal(h.codeCalls(), 1);
+
+        h.props.editData = { ...h.props.editData, running: true };
+        await vue.nextTick();
+        assert.deepEqual(h.emitted, []);
+        assert.equal(h.wx.uuid, 'session-1');
+
+        h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+        await poll;
+        assert.equal(h.saves.length, 1);
+        assert.equal(h.saves[0].id, 'account-a');
+        assert.equal(h.saves[0].wxSessionId, 'session-1');
+        assert.deepEqual(h.emitted, ['account-a', 'close']);
+    } finally { h.app.unmount(); }
+});
+
+test('changing the target account while exchanging the scanned QR cancels the save', async () => {
+    const h = modalHarness(true, { id: 'account-a', name: 'fixture', platform: 'wx' });
+    try {
+        await vue.nextTick();
+        const poll = h.intervals[0].callback();
+        await vue.nextTick();
+        assert.equal(h.codeCalls(), 1);
+
+        h.props.editData = { id: 'account-b', name: 'another', platform: 'wx' };
+        await vue.nextTick();
+        h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+        await poll;
+        assert.deepEqual(h.emitted, ['close']);
+        assert.equal(h.saves.length, 0);
     } finally { h.app.unmount(); }
 });
 
@@ -248,7 +294,7 @@ function dashboardHarness() {
     });
     const filename = path.join(root, 'web/src/views/Dashboard.vue');
     const source = fs.readFileSync(filename, 'utf8')
-        .replace('</script>', '\ndefineExpose({ reloginFromHome, rescanFromHome, onAccountSaved, showReloginModal })\n</script>');
+        .replace('</script>', '\ndefineExpose({ reloginFromHome, rescanFromHome, onAccountSaved, showReloginModal, dailyEvents, dailyEventCategory, visibleDailyEvents, events })\n</script>');
     const { descriptor } = compiler.parse(source, { filename });
     const code = compiler.compileScript(descriptor, { id: 'wx-dashboard-test' }).content;
     const stub = { __esModule: true, default: {} };
@@ -262,11 +308,13 @@ function dashboardHarness() {
         } },
         '@/components/ui/BaseButton.vue': stub, '@/components/ui/BaseInput.vue': stub,
         '@/components/ui/BaseSelect.vue': stub, '@/components/AccountModal.vue': stub,
+        '@/components/SessionRuntimeStatus.vue': stub,
         '@/stores/account': { useAccountStore },
         '@/stores/bag': { useBagStore },
         '@/stores/status': { useStatusStore },
         '@/stores/toast': { useToastStore },
         '@/utils/number-format': { formatCouponAmount: v => v, formatGoldAmount: v => v, formatGoldBeanAmount: v => v },
+        '@/utils/automation-observability': evaluate(fs.readFileSync(path.join(root, 'web/src/utils/automation-observability.ts'), 'utf8'), {}),
     }, { localStorage: storage, window: { setInterval: () => 0, clearInterval: () => {} } }).default;
     Dashboard.render = () => null;
     const renderer = vue.createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode: () => null, nextSibling: () => null });
@@ -281,6 +329,57 @@ function dashboardHarness() {
     };
     return { app, instance: () => instance, accountStore, statusStore: undefined, switchAccount, reloginCalls, toasts, fetchAccountCalls: h.fetchAccountCalls, clearCalls: h.clearCalls, setResponder: fn => { responder = fn; }, setFetchAccountsError: err => { h.fetchAccountsError = err; } };
 }
+
+test('真实Dashboard按动作类别筛今日事件，运行查询单独筛选，切账号即时清旧事件', async () => {
+    const h = dashboardHarness();
+    try {
+        await vue.nextTick(); await vue.nextTick();
+        const dash = h.instance();
+        dash.dailyEvents = [
+            { at: 1, level: 'info', type: 'harvest', message: '已有收菜' },
+            { at: 2, level: 'info', type: 'auto_task', category: 'task', message: '已领任务' },
+            { at: 3, level: 'info', type: 'auto_fertilizer', category: 'fertilizer', message: '已填充' },
+        ];
+        dash.dailyEventCategory = 'task';
+        await vue.nextTick();
+        assert.deepEqual(dash.visibleDailyEvents.map(row => row.type), ['auto_task']);
+        dash.dailyEventCategory = 'farm';
+        await vue.nextTick();
+        assert.deepEqual(dash.visibleDailyEvents.map(row => row.type), ['harvest']);
+        assert.ok(dash.events.some(group => group.value.includes('automation_query')));
+        h.switchAccount({ id: 'account-c', name: 'C', platform: 'wx' });
+        await vue.nextTick();
+        assert.deepEqual(dash.dailyEvents, []);
+        assert.equal(dash.dailyEventCategory, '');
+    } finally { h.app.unmount(); }
+});
+
+test('重新登录保留在线连接：真实 Dashboard 区分接管成功、待恢复与明确需要扫码', async () => {
+    const h = dashboardHarness();
+    try {
+        await vue.nextTick(); await vue.nextTick();
+        const dash = h.instance();
+        h.setResponder(async () => ({ ok: true, mode: 'existing_connection', connected: true }));
+        await dash.reloginFromHome();
+        assert.equal(dash.showReloginModal, false);
+        assert.match(h.toasts.at(-1)[1], /已恢复现有连接/);
+        h.setFetchAccountsError(new Error('synthetic account-list refresh failure'));
+        await dash.reloginFromHome(); await Promise.resolve(); await Promise.resolve();
+        assert.equal(dash.showReloginModal, false); assert.equal(h.toasts.at(-1)[0], 'success');
+        h.setFetchAccountsError(null);
+        for (const responder of [async () => ({ ok: false, needScan: false, recoveryPending: true, error: '原连接在线，等待接管' }),
+            async () => { throw Object.assign(new Error('synthetic pending'), { response: { data: { needScan: false, error: '原连接在线，等待接管' } } }); },
+            async () => { throw new Error('synthetic network error'); }]) {
+            h.setResponder(responder); await dash.reloginFromHome();
+            assert.equal(dash.showReloginModal, false); assert.equal(h.toasts.at(-1)[0], 'error');
+        }
+        h.setResponder(async () => ({ ok: false, needScan: true }));
+        await dash.reloginFromHome(); assert.equal(dash.showReloginModal, true);
+        dash.showReloginModal = false;
+        h.setResponder(async () => { throw Object.assign(new Error('synthetic rescan required'), { response: { data: { needScan: true } } }); });
+        await dash.reloginFromHome(); assert.equal(dash.showReloginModal, true);
+    } finally { h.app.unmount(); }
+});
 
 test('显式重新扫码入口：零直接重登请求，直接为当前账号打开扫码弹窗（在线 wx 可达）', async () => {
     const h = dashboardHarness();
@@ -340,9 +439,8 @@ test('autoAdd 关闭时对既有账号的重扫码仍写回原账号：完整会
 });
 
 test('autoAdd 关闭且无目标账号时保留旧手动路径', async () => {
-    const h = modalHarness();
+    const h = modalHarness(true, null);
     h.wx.config.autoAddAccount = false;
-    h.props.editData = null;
     try {
         await vue.nextTick(); const poll = h.intervals[0].callback(); await vue.nextTick();
         h.pendingCode.resolve({ success: true, code: 'fixture-manual-code' }); await poll;
@@ -524,3 +622,132 @@ test('账号列表刷新失败：当前账号缓存已清、无未处理异常�
         assert.deepEqual(h.toasts, [], '已保存的授权不得被误报为保存失败');
     } finally { await vue.nextTick(); await vue.nextTick(); h.app.unmount(); }
 });
+
+
+test('saved authorization without startup stays visible and cannot be mistaken for an online account', async () => {
+    const h = modalHarness();
+    try {
+        h.setSaveResponder(async () => ({ data: { ok: true, startup: { state: 'not_started', queued: false } } }));
+        await vue.nextTick(); const poll = h.intervals[0].callback(); await vue.nextTick();
+        h.pendingCode.resolve({ success: true, code: 'fixture-code' }); await poll;
+        assert.match(h.instance().errorMessage, /授权已保存.*登录尚未提交/);
+        assert.deepEqual(h.emitted, []);
+        assert.deepEqual(h.notices, []);
+    } finally { h.app.unmount(); }
+});
+
+test('late startup feedback after switching account is discarded', async () => {
+    const h = modalHarness();
+    const saving = deferred();
+    h.setSaveResponder(() => saving.promise);
+    try {
+        await vue.nextTick(); const poll = h.intervals[0].callback(); await vue.nextTick();
+        h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+        await vue.nextTick(); await vue.nextTick();
+        assert.equal(h.saves.length, 1);
+        h.props.editData = { id: 'account-b', name: 'other' };
+        await vue.nextTick();
+        saving.resolve({ data: { ok: true, startup: { state: 'submitted', queued: true } } });
+        await poll;
+        assert.deepEqual(h.emitted, ['close']);
+        assert.deepEqual(h.notices, []);
+    } finally { h.app.unmount(); }
+});
+
+for (const [state, recovery, notice, savedId] of [
+    ['submitted', {}, /已保存.*已提交登录.*等待账号上线/, 'created-account'],
+    ['not_started', { retryAvailable: true, recoveryQueued: true }, /已保存.*尚未提交.*已安排重试/, 'created-account'],
+    ['not_started', { retryAvailable: true, recoveryQueued: false }, /已保存.*尚未提交.*重试登录农场/, 'created-account'],
+    ['not_started', {}, /已保存.*尚未提交.*查看账号状态/, 'created-account'],
+    ['not_started', { statusCheckRequired: true }, /已保存.*暂未确认.*查看账号状态/, 'created-account'],
+    [undefined, {}, /已保存.*查看登录状态/, undefined],
+]) {
+    test(`new scan shows saved state and safely refreshes the account (${state}, ${JSON.stringify(recovery)})`, async () => {
+        const h = modalHarness(true, null);
+        try {
+            h.setSaveResponder(async () => ({ data: {
+                ok: true,
+                startup: state
+                    ? { state, queued: state === 'submitted', accountId: 'created-account', ...recovery }
+                    : { queued: true },
+                data: { accounts: [{ id: 'created-account' }, { id: 'other-account' }] },
+            } }));
+            await vue.nextTick();
+            const poll = h.intervals[0].callback();
+            await vue.nextTick();
+            h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+            await poll;
+            assert.equal(h.saves.length, 1);
+            assert.equal(h.saves[0].id, undefined);
+            assert.equal(h.notices.length, 1);
+            assert.match(h.notices[0], notice);
+            if (state !== 'submitted') assert.doesNotMatch(h.notices[0], /已提交登录|上线/);
+            assert.deepEqual(h.emitted, [savedId, 'close']);
+            assert.equal(h.wx.uuid, '');
+        } finally { h.app.unmount(); }
+    });
+}
+
+test('superseded new scan displays the current-state message without emitting a different account', async () => {
+    const h = modalHarness(true, null);
+    try {
+        h.setSaveResponder(async () => ({ data: {
+            ok: true,
+            startup: { state: 'superseded', queued: false },
+            data: { accounts: [{ id: 'other-account' }] },
+        } }));
+        await vue.nextTick();
+        const poll = h.intervals[0].callback();
+        await vue.nextTick();
+        h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+        await poll;
+        assert.match(h.instance().errorMessage, /扫码已被.*取代/);
+        assert.deepEqual(h.emitted, []);
+        assert.deepEqual(h.notices, []);
+        assert.equal(h.wx.uuid, '');
+    } finally { h.app.unmount(); }
+});
+
+for (const change of ['target', 'reopen', 'unmount']) {
+    test(`late new scan save response is discarded after ${change}`, async () => {
+        const h = modalHarness(true, null);
+        const saving = deferred();
+        const saveEntered = deferred();
+        h.setSaveResponder(() => {
+            saveEntered.resolve();
+            return saving.promise;
+        });
+        let mounted = true;
+        try {
+            await vue.nextTick();
+            const poll = h.intervals[0].callback();
+            await vue.nextTick();
+            h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+            await saveEntered.promise;
+            assert.equal(h.saves.length, 1);
+            if (change === 'target') {
+                h.props.editData = { id: 'other-account', name: 'other' };
+                await vue.nextTick();
+            } else if (change === 'reopen') {
+                h.props.show = false;
+                await vue.nextTick();
+                h.props.show = true;
+                await vue.nextTick();
+            } else {
+                h.app.unmount();
+                mounted = false;
+            }
+            saving.resolve({ data: { ok: true, startup: {
+                state: 'submitted', queued: true, accountId: 'created-account',
+            } } });
+            await poll;
+            assert.deepEqual(h.emitted, change === 'target' ? ['close'] : []);
+            assert.deepEqual(h.notices, []);
+            if (change === 'reopen') {
+                assert.equal(h.wx.uuid, 'session-2');
+                assert.equal(h.intervals[0].active, true);
+                assert.equal(h.instance().loading, false);
+            }
+        } finally { if (mounted) h.app.unmount(); }
+    });
+}

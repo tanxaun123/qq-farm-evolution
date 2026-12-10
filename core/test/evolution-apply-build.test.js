@@ -97,6 +97,9 @@ const SPECIAL_ENV = 'a"b $d \\e 空格 ;分号 $(echo hi) `tick`';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const shq = value => `'${String(value).replace(/'/g, `'\\''`)}'`;
 const tmux = args => execFileSync('tmux', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+// Explicit fixture shells retain real job control without running the owner's
+// login/profile hooks. Existing tmux servers otherwise ignore -f /dev/null.
+
 
 const BOT_SCRIPT = `
 const http = require('node:http');
@@ -191,6 +194,12 @@ function buildFixture(t, { helperSource = HELPER_CODE } = {}) {
   fs.mkdirSync(path.join(root, 'web', 'dist'), { recursive: true });
   fs.writeFileSync(path.join(root, '.gitignore'), 'tmp/\ncore/data/\nweb/dist/\n');
   fs.writeFileSync(path.join(root, 'core/scripts/evolution-apply-process.js'), helperSource);
+  const preflight = path.resolve(root, 'core/src/services/wx-update-preflight.js');
+  assert.equal(preflight.startsWith(root + path.sep), true);
+  fs.mkdirSync(path.dirname(preflight), { recursive: true });
+  // Resolve new preflight dependencies from the real candidate. The fixture
+  // source remains isolated and every shim target is read-only.
+  fs.writeFileSync(preflight, `module.exports=require(${JSON.stringify(path.join(__dirname, '../src/services/wx-update-preflight.js'))});\n`);
   fs.writeFileSync(path.join(root, 'web/package.json'), JSON.stringify({ name: 'web', private: true, scripts: { build: 'node build.cjs' } }));
   fs.writeFileSync(path.join(root, 'web/build.cjs'),
     "const fs=require('fs');let out='dist';for(let i=2;i<process.argv.length;i++){if(process.argv[i]==='--outDir')out=process.argv[i+1];}"
@@ -205,7 +214,7 @@ function buildFixture(t, { helperSource = HELPER_CODE } = {}) {
   git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', 'add', '.']);
   git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', 'commit', '-qm', 'fixture']);
   const head = git(['rev-parse', 'HEAD']);
-  tmux(['-f', '/dev/null', 'new-session', '-d', '-s', session, '-c', root, '-x', '200', '-y', '50']);
+  tmux(['-f', '/dev/null', 'new-session', '-e', 'PROMPT_COMMAND=', '-d', '-s', session, '-c', root, '-x', '200', '-y', '50', '/bin/bash', '--noprofile', '--norc']);
   // 只清理本 fixture 自己创建的会话；默认 tmux server 上其他会话（farm 等）绝不触碰。
   t.after(() => { try { tmux(['kill-session', '-t', session]); } catch {} });
   return {
@@ -341,7 +350,7 @@ test('真实 tmux pane 中连续两次应用：进程树保持原 pane、回执�
   tmux(['send-keys', '-t', f.target, '-l', `${shq(process.execPath)} -e ${shq(markerScript)} ${shq(bgPidFile)} &`]);
   tmux(['send-keys', '-t', f.target, 'Enter']);
   const otherSession = `${f.session}-other`;
-  tmux(['-f', '/dev/null', 'new-session', '-d', '-s', otherSession, '-c', f.root, '-x', '80', '-y', '24']);
+  tmux(['-f', '/dev/null', 'new-session', '-e', 'PROMPT_COMMAND=', '-d', '-s', otherSession, '-c', f.root, '-x', '80', '-y', '24', '/bin/bash', '--noprofile', '--norc']);
   t.after(() => { try { tmux(['kill-session', '-t', otherSession]); } catch {} });
   const otherPidFile = path.join(f.dataDir, 'other-pane.pid');
   tmux(['send-keys', '-t', `${otherSession}:0.0`, '-l', `${shq(process.execPath)} -e ${shq(markerScript)} ${shq(otherPidFile)}`]);
@@ -467,10 +476,14 @@ test('旁观端口持有者、脏工作区与自主关闭都在停服前如实�
   // 自主开关关闭（toggle-off 竞态）：构建后、停服前取消，候选与旧服务保留。
   fs.writeFileSync(path.join(f.dataDir, 'activity-evolve-state.json'),
     JSON.stringify({ autonomousEvolutionEnabled: false, status: 'applying' }));
+  const previousReady = { phase: 'ready', newPid: bot.pid, newStarttime: botStart, expectedHead: f.head };
+  fs.writeFileSync(path.join(f.dataDir, 'evolution-apply-receipt.json'), JSON.stringify(previousReady));
   const cancelled = await runApply(f, { botPid: bot.pid, botStarttime: botStart, port, autonomy: true });
   assert.equal(cancelled.code, 1);
-  assert.equal(cancelled.receipt.phase, 'failed');
-  assert.match(cancelled.receipt.error, /自主进化已被关闭/);
+  assert.deepEqual(cancelled.receipt, previousReady, '停服前失败不能覆盖仍运行的 ready 身份');
+  const attempt = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'evolution-apply-attempt.json'), 'utf8'));
+  assert.equal(attempt.phase, 'failed_before_stop');
+  assert.match(attempt.error, /自主进化已被关闭/);
   assert.ok(botAlive());
   assert.equal(fs.readFileSync(path.join(f.root, 'web/dist/index.html'), 'utf8'), 'old UI', '候选与旧服务保留');
 });
@@ -504,7 +517,7 @@ setInterval(() => {}, 1e9);
 // --target-root 全链证明 → 构建/切换都落在运行时根，原库保留物（脏树）逐字节
 // 不动、旁观不受伤、两次连续切换各有独立运行时根。
 // ---------------------------------------------------------------------------
-function buildTargetFixture(t) {
+function buildTargetFixture(t, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'farm-apply-target-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const root = path.join(dir, 'repo');
@@ -515,23 +528,34 @@ function buildTargetFixture(t) {
   fs.mkdirSync(path.join(root, 'core', 'src'), { recursive: true });
   fs.mkdirSync(path.join(dataDir, 'logs'), { recursive: true });
   fs.mkdirSync(path.join(root, 'web', 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(root, '.gitignore'), 'tmp/\ncore/data/\nweb/dist/\n');
+  fs.writeFileSync(path.join(root, '.gitignore'), 'tmp/\ncore/data/\nweb/dist\n');
   fs.copyFileSync(HELPER_SOURCE, path.join(root, 'core/scripts/evolution-apply-process.js'));
   fs.writeFileSync(path.join(root, 'core/client.js'), BOT_SCRIPT);
   fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
   // helper 的服务依赖经 re-export shim 指回候选仓真实模块（依赖链保持真实，
   // fixture 只提供落点；与 autonomy 子进程夹具同构）。
   fs.mkdirSync(path.join(root, 'core/src/services'), { recursive: true });
-  for (const name of ['evolution-publish', 'evolution-validation', 'evolution-worktree']) {
+  for (const name of ['evolution-publish', 'evolution-validation', 'evolution-worktree', 'wx-update-preflight', 'program-update', 'program-update-overlay', 'program-update-recovery', 'program-update-cache']) {
     fs.writeFileSync(path.join(root, 'core/src/services', `${name}.js`),
       `module.exports=require(${JSON.stringify(path.join(__dirname, `../src/services/${name}.js`))});\n`);
   }
+  fs.mkdirSync(path.join(root, 'core/src/runtime'), { recursive: true });
+  for (const name of ['session-physical-proof', 'session-update']) fs.writeFileSync(path.join(root, 'core/src/runtime', `${name}.js`),
+    `module.exports=require(${JSON.stringify(path.join(__dirname, `../src/runtime/${name}.js`))});\n`);
   fs.writeFileSync(path.join(root, 'core/src/example.js'), 'module.exports = 1;\n');
   fs.writeFileSync(path.join(root, 'docs/HANDOFF.md'), 'Fixture constraints\n');
   fs.writeFileSync(path.join(root, 'web/package.json'), JSON.stringify({ name: 'web', private: true, scripts: { build: 'node build.cjs' } }));
   fs.writeFileSync(path.join(root, 'web/build.cjs'),
     "const fs=require('fs');let out='dist';for(let i=2;i<process.argv.length;i++){if(process.argv[i]==='--outDir')out=process.argv[i+1];}"
     + "fs.mkdirSync(out,{recursive:true});fs.writeFileSync(require('path').join(out,'index.html'),'rebuilt');\n");
+  if (options.cachedBundle) {
+    fs.appendFileSync(path.join(root, '.gitignore'), '\n/node_modules\n/core/node_modules\n/web/node_modules\n');
+    for (const context of ['', 'core']) fs.writeFileSync(path.join(root, context, 'package.json'), JSON.stringify({ name: context || 'fixture', version: '1.0.0' }));
+    fs.writeFileSync(path.join(root, 'pnpm-lock.yaml'), 'synthetic-lock\n');
+    for (const context of ['', 'core', 'web']) fs.symlinkSync(fs.realpathSync(path.resolve(__dirname, '..', '..', context, 'node_modules')), path.join(root, context, 'node_modules'), 'dir');
+    const build = path.join(root, 'web/build.cjs');
+    fs.writeFileSync(build, "if(process.env.FIXTURE_BUILD_MUST_NOT_RUN==='1')process.exit(71);\n" + fs.readFileSync(build, 'utf8'));
+  }
   fs.writeFileSync(path.join(root, 'web/dist/index.html'), 'old UI');
   const git = (args, cwd = root) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }).trim();
   execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote]);
@@ -546,7 +570,7 @@ function buildTargetFixture(t) {
   // 脏原库上运行——这正是 Stage C 要保护的真实形态）。
   fs.writeFileSync(path.join(root, 'core/src/example.js'), 'module.exports = 2; // dirty hold\n');
   fs.writeFileSync(path.join(root, 'core/src/untracked-hold.js'), 'module.exports = "untracked";\n');
-  tmux(['-f', '/dev/null', 'new-session', '-d', '-s', session, '-c', root, '-x', '200', '-y', '50']);
+  tmux(['-f', '/dev/null', 'new-session', '-e', 'PROMPT_COMMAND=', '-d', '-s', session, '-c', root, '-x', '200', '-y', '50', '/bin/bash', '--noprofile', '--norc']);
   t.after(() => { try { tmux(['kill-session', '-t', session]); } catch {} });
   return {
     root, dataDir, session, target: `${session}:0.0`, git,
@@ -609,7 +633,7 @@ test('目标根切换 e2e：真实远端+任务/运行时区、正式脚本形�
   tmux(['send-keys', '-t', f.target, '-l', `${shq(process.execPath)} -e ${shq(markerScript)} ${shq(bgPidFile)} &`]);
   tmux(['send-keys', '-t', f.target, 'Enter']);
   const otherSession = `${f.session}-other`;
-  tmux(['-f', '/dev/null', 'new-session', '-d', '-s', otherSession, '-c', f.root, '-x', '80', '-y', '24']);
+  tmux(['-f', '/dev/null', 'new-session', '-e', 'PROMPT_COMMAND=', '-d', '-s', otherSession, '-c', f.root, '-x', '80', '-y', '24', '/bin/bash', '--noprofile', '--norc']);
   t.after(() => { try { tmux(['kill-session', '-t', otherSession]); } catch {} });
   const otherPidFile = path.join(f.dataDir, 'other-pane.pid');
   tmux(['send-keys', '-t', `${otherSession}:0.0`, '-l', `${shq(process.execPath)} -e ${shq(markerScript)} ${shq(otherPidFile)}`]);
@@ -931,4 +955,79 @@ test('夹具隔离回归：生产形态钩子注入下真实 Git 夹具推送仅
     // 宿主环境未被夹具触碰。
     assert.deepEqual(gitConfigSnapshot(), hostBefore);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+for (const { fails, cachedBundle = false, published = false } of [{ fails: true }, { fails: false }, { fails: 'late_exit' }, { fails: false, cachedBundle: true, published: true }, { fails: false, published: true }]) test(`independent version update: real tmux ${published ? 'published release ' : ''}${cachedBundle ? 'cached bundle ' : ''}${fails ? 'failed startup restores the old certificate and manager' : 'successful startup publishes the exact new certificate'}`, async t => {
+  const f = buildTargetFixture(t, { cachedBundle }); t.after(() => f.killEvidencePids());
+  const publish = require('../src/services/evolution-publish');
+  const validation = require('../src/services/evolution-validation');
+  const update = require('../src/services/program-update');
+  const manifest = publish.ensureHoldManifest(f.dataDir, f.root);
+  const oldProvenance = publish.createTaskWorkspace({ repoRoot: f.root, dataDir: f.dataDir, runId: 'version-old' });
+  const old = publish.prepareRuntimeWorkspace({ repoRoot: f.root, dataDir: f.dataDir, runId: 'version-old', commit: oldProvenance.publicBase });
+  const oldRecord = { runId: 'version-old', commit: oldProvenance.publicBase, runtimeRoot: old.runtimeRoot,
+    sourceFingerprint: old.logicFingerprint, holdDigest: publish.holdDigest(manifest), createdAt: Date.now() };
+  publish.recordApplyTarget(f.dataDir, oldRecord); writeValidationRecord(f.dataDir, old.logicFingerprint);
+  const certificate = JSON.stringify({ version: 1, target: oldRecord, marker: 'the original ready certificate' });
+  const certFile = path.join(f.dataDir, 'evolution-approved-runtime.json'); fs.writeFileSync(certFile, certificate, { mode: 0o600 });
+  const backup = Object.fromEntries(['evolution-workspace.json', 'evolution-holds.json', 'evolution-validation.json', 'evolution-apply-target.json'].map(name => [name, fs.readFileSync(path.join(f.dataDir, name), 'utf8')]));
+  const proof = path.join(f.dataDir, 'version-proof'); fs.mkdirSync(proof);
+  const provenance = publish.createTaskWorkspace({ repoRoot: f.root, dataDir: proof, runId: 'version-target' });
+  const broken = path.join(provenance.taskRoot, 'core/client.js');
+  assert.ok(broken.startsWith(provenance.taskRoot + path.sep));
+  fs.writeFileSync(broken, fails === "late_exit" ? BOT_SCRIPT.replace('{"ok":true}', '{"ok":false}') + "\nsetTimeout(() => process.exit(2), 1500);\n" : fails ? BOT_SCRIPT.replace("if (process.env.BOT_NO_LISTEN !== '1')", "if (false)").replace("setInterval(() => {}, 1e9);", "process.exit(2);") : BOT_SCRIPT + "\n// next version\n");
+  f.git(['add', '.'], provenance.taskRoot); f.git(['commit', '-qm', 'fixture target exits'], provenance.taskRoot);
+  const head = f.git(['rev-parse', 'HEAD'], provenance.taskRoot); f.git(['push', '-q', 'origin', 'HEAD:main'], provenance.taskRoot);
+  const runtime = publish.prepareRuntimeWorkspace({ repoRoot: f.root, dataDir: proof, runId: 'version-target', commit: head });
+  publish.recordHoldManifest(proof, manifest);
+  if (published) require('../src/services/program-update-cache').recordPublishedRelease({ dataDir: proof, sourceRoot: provenance.taskRoot, commit: head, runId: 'version-target' });
+  else writeValidationRecord(proof, runtime.logicFingerprint);
+  publish.recordApplyTarget(proof, { runId: 'version-target', commit: head, runtimeRoot: runtime.runtimeRoot,
+    sourceFingerprint: runtime.logicFingerprint, holdDigest: publish.holdDigest(manifest), createdAt: Date.now() });
+  const port = await freePort(), evidence = path.join(f.dataDir, 'bot-evidence.jsonl');
+  const command = `cd ${shq(path.join(old.runtimeRoot, 'core'))} && BOT_SPECIAL=${shq('retained private context')} ${shq(process.execPath)} client.js ${port} ${shq(evidence)}`;
+  tmux(['send-keys', '-t', f.target, '-l', command]); tmux(['send-keys', '-t', f.target, 'Enter']);
+  await waitFor(() => healthOk(port), 10000, 'old manager ready');
+  const first = readEvidence(evidence)[0], start = helper.processStarttime(first.pid);
+  const backupFile = path.join(proof, 'previous-shared-records.json'); update.put(backupFile, backup);
+  update.put(path.join(f.dataDir, 'program-update.json'), { runId: 'version-target', phase: 'applying', proofDir: proof,
+    targetCommit: head, botPid: first.pid, botStarttime: start, sharedProofBackup: backupFile, overlay: null, ...(published ? { installOnly: true, root: old.runtimeRoot } : {}) });
+  update.put(path.join(f.dataDir, 'program-update-lock/owner.json'), { runId: 'version-target' });
+  for (const name of Object.keys(backup)) if (!published || name !== 'evolution-validation.json') update.put(path.join(f.dataDir, name), update.read(path.join(proof, name)));
+  if (published) update.put(path.join(f.dataDir, 'program-update-release.json'), update.read(path.join(proof, 'program-update-release.json')));
+  if (cachedBundle) {
+    const bundle = path.join(f.dataDir, 'verified-public-bundle'); fs.mkdirSync(bundle);
+    fs.writeFileSync(path.join(bundle, 'index.html'), 'verified cached UI');
+    update.put(path.join(f.dataDir, 'program-update-public-build.json'), { kind: 'published-web-build', commit: head, root: bundle });
+  }
+  const child = spawn(process.execPath, [path.join(old.runtimeRoot, 'core/scripts/evolution-apply-process.js'), '--bot-pid', String(first.pid),
+    '--bot-starttime', start, '--expected-head', head, '--tmux-target', f.target, '--data-dir', f.dataDir,
+    '--admin-port', String(port), '--target-root', runtime.runtimeRoot, '--program-update', 'version-target', '--proof-dir', proof], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, ...(cachedBundle ? { FIXTURE_BUILD_MUST_NOT_RUN: '1' } : {}) } });
+  let stderr = ''; child.stderr.on('data', bytes => { stderr += bytes; });
+  const code = await new Promise(resolve => child.once('exit', resolve));
+  let cacheFailure = '';
+  if (cachedBundle && code !== 0) {
+    const details = {};
+    for (const name of ['evolution-apply-receipt.json', 'evolution-apply-attempt.json']) {
+      const file = path.join(f.dataDir, name); if (fs.existsSync(file)) details[name] = JSON.parse(fs.readFileSync(file));
+    }
+    for (const [label, root] of [['owner', f.root], ['old', old.runtimeRoot], ['target', runtime.runtimeRoot]]) details[label] = f.git(['status', '--porcelain', '--untracked-files=all'], root);
+    cacheFailure = JSON.stringify(details);
+  }
+  assert.equal(code, fails ? 1 : 0, stderr + cacheFailure);
+  const receipt = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'evolution-apply-receipt.json')));
+  assert.equal(receipt.phase, fails ? 'rolled_back' : 'ready', stderr);
+  if (fails) { assert.equal(receipt.restoredCommit, oldProvenance.publicBase); assert.equal(fs.readFileSync(certFile, 'utf8'), certificate); }
+  else { assert.equal(receipt.programUpdateId, 'version-target'); assert.equal(JSON.parse(fs.readFileSync(certFile)).target.commit, head); }
+  assert.equal(await healthOk(port), true);
+  assert.notEqual(receipt.newPid, first.pid);
+  const restored = readEvidence(evidence).find(item => item.pid === receipt.newPid);
+  assert.equal(restored.special, 'retained private context');
+  const pane = Number(tmux(['display-message', '-p', '-t', f.target, '#{pane_pid}']));
+  assert.equal(helper.isDescendantOf(receipt.newPid, pane), true);
+  assert.equal(fs.existsSync(path.join(f.dataDir, 'evolution-apply-context.json')), false);
+  if (cachedBundle) assert.equal(fs.readFileSync(path.join(runtime.runtimeRoot, 'web/dist/index.html'), 'utf8'), 'verified cached UI');
+  if (published) { const applied = JSON.parse(fs.readFileSync(certFile)); assert.equal(applied.validation.kind, 'published-release'); assert.equal(applied.validation.state, 'published'); assert.deepEqual(applied.validation.checks, []); }
+  assert.equal(validation.logicSnapshot(old.runtimeRoot).fingerprint, old.logicFingerprint);
 });

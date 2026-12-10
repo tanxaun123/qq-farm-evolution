@@ -13,6 +13,7 @@ export interface Land {
   plantImage?: string
   status: string
   matureInSec: number
+  matureAtSec?: number
   phaseStartTime?: number
   phaseEndTime?: number
   needWater?: boolean
@@ -26,11 +27,14 @@ export const useFarmStore = defineStore('farm', () => {
   const seeds = ref<any[]>([])
   const summary = ref<any>({})
   const loading = ref(false)
+  let landsReadSequence = 0
   const dogSkillGiftPendingCount = ref(0)
   const dogSkillGiftLoading = ref(false)
   const dogSkillGiftError = ref('')
 
   function clearFarmData() {
+    ++landsReadSequence
+    loading.value = false
     lands.value = []
     seeds.value = []
     summary.value = {}
@@ -44,24 +48,29 @@ export const useFarmStore = defineStore('farm', () => {
     return currentId === String(accountId)
   }
 
-  async function fetchLands(accountId: string) {
+  async function fetchLands(accountId: string, errorFeedback: 'global' | 'consumer' = 'global') {
     if (!accountId)
-      return
+      return false
     const requestedId = String(accountId)
+    const sequence = ++landsReadSequence
     loading.value = true
     try {
       const { data } = await api.get('/api/lands', {
+        errorFeedback,
         headers: { 'x-account-id': accountId },
       })
-      if (!isCurrentAccount(requestedId))
-        return
+      if (sequence !== landsReadSequence || !isCurrentAccount(requestedId))
+        return false
       if (data && data.ok) {
         lands.value = data.data.lands || []
         summary.value = data.data.summary || {}
+        return true
       }
+      return false
     }
     finally {
-      loading.value = false
+      if (sequence === landsReadSequence && isCurrentAccount(requestedId))
+        loading.value = false
     }
   }
 
@@ -164,9 +173,21 @@ export const useFarmStore = defineStore('farm', () => {
   }
 
   return {
-    lands, summary, seeds, loading,
-    dogSkillGiftPendingCount, dogSkillGiftLoading, dogSkillGiftError,
-    clearFarmData, fetchLands, fetchSeeds, fetchDogSkillGiftStatus, claimDogSkillGifts,
-    operate, fertilizeLand, removePlant, removeAllPlants,
+    lands,
+    summary,
+    seeds,
+    loading,
+    dogSkillGiftPendingCount,
+    dogSkillGiftLoading,
+    dogSkillGiftError,
+    clearFarmData,
+    fetchLands,
+    fetchSeeds,
+    fetchDogSkillGiftStatus,
+    claimDogSkillGifts,
+    operate,
+    fertilizeLand,
+    removePlant,
+    removeAllPlants,
   }
 })

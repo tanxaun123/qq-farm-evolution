@@ -1,3 +1,32 @@
+
+// Persistent-session async operation tracking.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  dispatchDueCacheStealTargets = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:dispatchDueCacheStealTargets', dispatchDueCacheStealTargets);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  bootstrapFriendDogInfoCacheIfNeeded = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:bootstrapFriendDogInfoCacheIfNeeded', bootstrapFriendDogInfoCacheIfNeeded);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  checkFriends = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:checkFriends', checkFriends);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  friendCheckLoop = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:friendCheckLoop', friendCheckLoop);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  checkAndAcceptApplications = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:checkAndAcceptApplications', checkAndAcceptApplications);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  acceptFriendsWithRetry = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:acceptFriendsWithRetry', acceptFriendsWithRetry);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  runBadOnceOnStartup = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:runBadOnceOnStartup', runBadOnceOnStartup);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  syncFriendsFromGids = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:syncFriendsFromGids', syncFriendsFromGids);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  pullInteractActivity = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:pullInteractActivity', pullInteractActivity);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  refreshFriendRipeSchedule = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:refreshFriendRipeSchedule', refreshFriendRipeSchedule);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  presencePollTick = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:presencePollTick', presencePollTick);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  watchlistPollTick = require('./business-state').wrapBusinessFunction('services/friend-orchestrator.js:watchlistPollTick', watchlistPollTick);
+}
+const { parentPort } = require('node:worker_threads');
 const { CONFIG } = require('../config/config');
 const {
   isAutomationOn,
@@ -8,9 +37,9 @@ const {
   getKnownFriendGids,
   applyConfigSnapshot,
   getFriendBadRetryDate,
+  saveFriendBadRetryDate,
   readFriendDogInfoCache,
   getPauseRemainMs,
-  getFriendQuietHours,
 } = require('../models/store');
 const { getUserState, isConnected, networkEvents } = require('../utils/network');
 const { toNum, log, logWarn, randomDelay, getServerTimeSec } = require('../utils/utils');
@@ -28,7 +57,6 @@ const {
   watchFriend,
   setPriorityGids,
   isPriorityGid,
-  isFertilizerHot,
   getFriendRipeSnapshot,
   getFriendRipeSnapshots,
   getNextKnownFriendRipeEntry,
@@ -68,9 +96,10 @@ const {
   clearAllInvalidKnownFriendGidCooldown,
 } = require('./friend-api');
 const {
+  BAD_SHARED_OPERATION_ID,
   checkDailyReset,
-  canOperate,
   canOperateBad,
+  getOperationLimits,
   getCanGetHelpExp,
   getHelpAutoDisabledByLimit,
   updateOperationLimits,
@@ -259,10 +288,12 @@ async function dispatchDueCacheStealTargets(targets, { myGid, preEnter = null, s
   const accountId = process.env.FARM_ACCOUNT_ID || '';
   const dispatched = new Set();
   const tally = { steal: 0, water: 0, weed: 0, bug: 0, putBug: 0, putWeed: 0 };
-  if (targets.length > 0 && canOperate(0x2714)) {
+  // Harvest eligibility comes from the target farm. The daily insect-placement counter is unrelated.
+  if (targets.length > 0) {
     require('./request-governor').setContentionMode(true, Date.now() + 60_000);
     for (const target of targets) {
-      if (seq !== friendReadLifecycleSeq || !canOperate(0x2714) || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+      if (seq !== friendReadLifecycleSeq || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+      if (getPauseRemainMs(accountId) > 0) break;
       const targetPreEnter = preEnter && Number(preEnter.gid) === Number(target.gid)
         ? preEnter
         : null;
@@ -311,14 +342,12 @@ let watchlistPollLoopArmed = false;
 const WATCHLIST_POLL_TICK_MS = 3_000;
 // 普通重点巡田只负责更新成熟墙钟/施肥基线，不关心对方日常收菜和重种。
 // 未知或无作物保持 5-8 分钟；已知进入 122 分钟观察范围收紧到 45-75 秒。
-// 真正发现施肥趋势后由 fertilizer-watch 独立切换到秒级 HOT。
+// 不再因施肥信号另起秒级追踪。
 // 2026-09-23 驻留推送通道实测存活（150-250ms 级到达）：在线/施肥发现交给
 // LandsNotify 推送（lands_push 证据自动收紧到 45-75s），常态巡田只负责
 // 成熟墙钟刷新与驻留状态续期，降回 10-15 分钟。
 const WATCHLIST_POLL_IDLE_MIN_MS = 10 * 60_000;
 const WATCHLIST_POLL_IDLE_MAX_MS = 15 * 60_000;
-const WATCHLIST_POLL_WINDOW_MIN_MS = 45_000;
-const WATCHLIST_POLL_WINDOW_MAX_MS = 75_000;
 // 好友在线快档（at_home 命中）：1 秒内感知农场变化
 const WATCHLIST_POLL_ONLINE_MIN_MS = 700;
 const WATCHLIST_POLL_ONLINE_MAX_MS = 1_000;
@@ -332,65 +361,23 @@ const BAD_FAILURE_LIMIT = 3;
 const DUE_PREARM_MS = 10_000;
 // 重点监控好友提前更久布控
 const DUE_PREARM_WATCHLIST_MS = 60_000;
+const WATCHLIST_WAKE_BEFORE_MS = DUE_PREARM_WATCHLIST_MS;
 // 成熟后保留短时直接抢收重试；超过宽限的旧墙钟不再永久占住调度器。
 const STEAL_OVERDUE_GRACE_MS = 90_000;
 // 化肥一次最多催熟约 2 小时：重点监控好友在成熟前进入低频观察范围。
 // 窗口分钟数可按账号配置（friendQuietHours.watchlistWakeBeforeMinutes，默认 122）
-const DEFAULT_WATCHLIST_WAKE_BEFORE_MINUTES = 122;
-const WATCHLIST_WAKE_BEFORE_MS = DEFAULT_WATCHLIST_WAKE_BEFORE_MINUTES * 60 * 1000;
 
 /** 重点监控好友当前生效的低频观察范围毫秒数（面板可配，默认 122 分钟） */
-function getWatchlistWakeBeforeMs() {
-  const minutes = Number((getFriendQuietHours() || {}).watchlistWakeBeforeMinutes) || 0;
-  return (minutes > 0 ? Math.min(360, minutes) : DEFAULT_WATCHLIST_WAKE_BEFORE_MINUTES) * 60 * 1000;
-}
+function getWatchlistWakeBeforeMs() { return DUE_PREARM_WATCHLIST_MS; }
 
 function nextWatchlistPollDelayMs(remainMs, options = {}) {
   const remain = Number(remainMs) || 0;
-  const wakeBeforeMs = Math.max(
-    DUE_PREARM_WATCHLIST_MS,
-    Number(options.wakeBeforeMs) || getWatchlistWakeBeforeMs()
-  );
-  const randomDelay = typeof options.randomDelay === 'function'
-    ? options.randomDelay
-    : gaussianInt;
-  // 2026-09-23 事故修复（用户定标）：在线/活跃档位必须先于一切成熟窗口判断。
-  // 旧顺序把 onlineNow/activityEvidence 排在"作物离成熟>122 分钟"分支之后，
-  // 导致好友正在地里施肥时（作物离熟还远），巡田仍按 10-15 分钟慢档走——
-  // 推送拉近的进门能看到当下，但后续节奏完全跟不上。
-  // 在线=1s 盯（好友在农场 or 10 秒内有动作推送）；活跃=45-75s（30 分钟窗）；
-  // 动作断流 10 秒/离场后自动逐级放缓，与成熟远近无关。
-  if (options.onlineNow) {
-    return randomDelay(WATCHLIST_POLL_ONLINE_MIN_MS, WATCHLIST_POLL_ONLINE_MAX_MS);
-  }
-  if (remain <= 0) {
-    return randomDelay(WATCHLIST_POLL_IDLE_MIN_MS, WATCHLIST_POLL_IDLE_MAX_MS);
-  }
-  if (options.activityEvidence) {
-    return randomDelay(WATCHLIST_POLL_WINDOW_MIN_MS, WATCHLIST_POLL_WINDOW_MAX_MS);
-  }
-  if (remain > wakeBeforeMs) {
-    // 不能让窗口外已经挂好的慢档定时器睡过观察窗口入口。
-    return Math.max(
-      WATCHLIST_POLL_TICK_MS,
-      Math.min(
-        randomDelay(WATCHLIST_POLL_IDLE_MIN_MS, WATCHLIST_POLL_IDLE_MAX_MS),
-        remain - wakeBeforeMs
-      )
-    );
-  }
-  if (remain <= DUE_PREARM_WATCHLIST_MS) {
-    // PREARM 已独立按成熟墙钟触发，无需继续进门确认日常状态。
-    return randomDelay(WATCHLIST_POLL_WINDOW_MIN_MS, WATCHLIST_POLL_WINDOW_MAX_MS);
-  }
-  // 不错过成熟前 60 秒的 PREARM 武装点；其余时间保持单目标抖动基线刷新。
-  return Math.max(
-    WATCHLIST_POLL_TICK_MS,
-    Math.min(
-      randomDelay(WATCHLIST_POLL_WINDOW_MIN_MS, WATCHLIST_POLL_WINDOW_MAX_MS),
-      remain - DUE_PREARM_WATCHLIST_MS
-    )
-  );
+  const randomDelay = typeof options.randomDelay === 'function' ? options.randomDelay : gaussianInt;
+  // Verified online and activity paths remain independent of maturity distance.
+  if (options.onlineNow) return randomDelay(WATCHLIST_POLL_ONLINE_MIN_MS, WATCHLIST_POLL_ONLINE_MAX_MS);
+  const baseline = randomDelay(WATCHLIST_POLL_IDLE_MIN_MS, WATCHLIST_POLL_IDLE_MAX_MS);
+  if (remain <= DUE_PREARM_WATCHLIST_MS) return baseline; // exact deadline is handled by PREARM
+  return Math.max(WATCHLIST_POLL_TICK_MS, Math.min(baseline, remain - DUE_PREARM_WATCHLIST_MS));
 }
 
 function isWatchlistObservationWindow(remainMs) {
@@ -497,16 +484,14 @@ function applyWatchlistEnterError(attempt, err) {
 
 /**
  * 暂停门：只拦"普通基线巡田"这一档。在线（1s 档）、活跃证据（45-75s 档）、
- * 施肥 HOT、观察窗（配置观察窗 + PREARM + 成熟到点）任一命中即放行。
+ * 自然成熟窗口（PREARM + 成熟到点）任一命中即放行。
  * evidence 由调用方计算传入，便于测试注入。
  */
 function isWatchlistBaselinePaused(gid, now, remainMs, evidence = {}) {
   const id = toNum(gid);
   const row = id ? watchlistPauseRows.get(id) : null;
   if (!row || !row.paused) return false;
-  const at = toNum(now) || Date.now();
-  if (evidence.onlineNow || evidence.activityEvidence) return false;
-  if (isFertilizerHot(id, at)) return false;
+  if (evidence.onlineNow) return false;
   if (isWatchlistObservationWindow(remainMs)) return false;
   return true;
 }
@@ -629,7 +614,7 @@ function resetWatchlistPauseStateForTests() {
 /**
  * 实际尝试完成后安排下一次重点巡田时刻（三种结果共用）。
  * 异常期只放慢未知/窗口外的普通基线巡检：基线间隔之上追加额外等待；
- * 观察窗内与已确认的施肥 HOT 不加额外等待，保持原有节奏。
+ * 观察窗内与在线或自然成熟窗口 不加额外等待，保持原有节奏。
  */
 function scheduleWatchlistPollNext(gid, now, remainMs, slowdown) {
   const onlineNow = isFriendOnlineEvidence(gid, now);
@@ -638,8 +623,7 @@ function scheduleWatchlistPollNext(gid, now, remainMs, slowdown) {
     onlineNow,
   });
   const inObservationWindow = isWatchlistObservationWindow(remainMs);
-  const hasActivityEvidence = isFriendActiveEvidence(gid, now);
-  if (slowdown && slowdown.active && !isFertilizerHot(gid, now) && !inObservationWindow && !hasActivityEvidence) {
+  if (slowdown && slowdown.active && !onlineNow && !inObservationWindow) {
     const floorMs = Math.max(30_000, Number(slowdown.recommendedDelayMs) || 90_000);
     return now + baselineDelay + gaussianInt(floorMs, Math.floor(floorMs * 1.5));
   }
@@ -762,11 +746,21 @@ async function bootstrapFriendDogInfoCacheIfNeeded() {
   }
 }
 
-function syncAutomationPatchToMaster(patch) {
-  postToMaster({
-    type: 'automation_patch',
-    patch,
-  });
+function setFriendBadPause(retryDate) {
+  const accountId = process.env.FARM_ACCOUNT_ID || '';
+  const managed = Boolean(process.send || parentPort || process.env.FARM_WORKER === '1'
+    || process.env.FARM_SESSION_BUSINESS === '1');
+  const patch = { friendBadRetryDate: retryDate };
+  // Keep the account's pause durable even when the session host has no manager.
+  saveFriendBadRetryDate(retryDate, accountId);
+  applyConfigSnapshot(patch, { accountId, persist: !managed });
+  if (!managed || process.connected === false) return;
+  const message = { type: 'automation_patch', patch };
+  if (typeof process.send === 'function') {
+    try { process.send(message, () => {}); } catch { /* The date is already saved for this account. */ }
+  } else {
+    postToMaster(message);
+  }
 }
 
 function resetBadFailureCount() {
@@ -783,13 +777,8 @@ function getLocalDateKey(offsetDays = 0) {
 }
 
 function pauseFriendBadUntilTomorrow(reason) {
-  const accountId = process.env.FARM_ACCOUNT_ID || '';
   const retryDate = getLocalDateKey(1);
-  applyConfigSnapshot(
-    { friendBadRetryDate: retryDate },
-    { accountId }
-  );
-  syncAutomationPatchToMaster({ friendBadRetryDate: retryDate });
+  setFriendBadPause(retryDate);
   resetBadFailureCount();
   log('好友', `捣乱连续失败 ${BAD_FAILURE_LIMIT} 次，已暂停至 ${retryDate} 再尝试。最后错误: ${reason || '未知'}`, {
     module: 'friend',
@@ -807,8 +796,7 @@ function isFriendBadPaused() {
   if (!retryDate) return false;
   if (getLocalDateKey() < retryDate) return true;
 
-  applyConfigSnapshot({ friendBadRetryDate: '' }, { accountId });
-  syncAutomationPatchToMaster({ friendBadRetryDate: '' });
+  setFriendBadPause('');
   resetBadFailureCount();
   return false;
 }
@@ -874,6 +862,23 @@ function trackBadVisitResult(result, target, context = {}) {
   });
 }
 
+// A maturity notification uses the normal roster and visit lock; it cannot add a friend.
+async function visitLinkedFarm(target, userState, accountId, roundSeq, owner) {
+  const eligible = () => roundSeq === friendReadLifecycleSeq && target.current()
+    && isAutomationOn('friend') && isAutomationOn('friend_steal') && isConnected()
+    && !inFriendQuietHours() && getPauseRemainMs(accountId) <= 0 && !getBreakerState().active
+    && !ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS) && !getFriendBlacklist(accountId).includes(target.gid);
+  if (!eligible() || isSummaryReadBlocked()) return false;
+  const roster = await getAllFriends(false, observation => settleSummaryReadGate(roundSeq, observation));
+  const friend = extractReplyFriends(roster).find(row => toNum(row.gid) === target.gid);
+  if (!friend || !eligible()) return false;
+  owner.phase = 'visit';
+  const tally = { steal: 0 };
+  await visitFriendForSteal({ gid: target.gid, name: friend.remark || friend.name }, tally,
+    userState.gid, accountId, { linkedTarget: { ...target, current: eligible } });
+  return tally.steal > 0;
+}
+
 // ===== Main friend check routine =====
 
 /**
@@ -881,7 +886,8 @@ function trackBadVisitResult(result, target, context = {}) {
  * Called by the loop or triggered externally.
  */
 async function checkFriends(options = {}) {
-  if (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return false;
+  const accountId = process.env.FARM_ACCOUNT_ID || '';
+  if (getPauseRemainMs(accountId) > 0) return false;
   const roundSeq = friendReadLifecycleSeq;
   const userState = getUserState();
   if (!isAutomationOn('friend') || !isConnected()) return false;
@@ -905,8 +911,8 @@ async function checkFriends(options = {}) {
   if (ownHarvestIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return false;
   await bootstrapFriendDogInfoCacheIfNeeded();
   if (roundSeq !== friendReadLifecycleSeq || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return false;
+  if (getPauseRemainMs(accountId) > 0) return false;
 
-  const accountId = process.env.FARM_ACCOUNT_ID || '';
   const helpEnabled = !!isAutomationOn('friend_help');
   const stealEnabled = !!isAutomationOn('friend_steal');
   const badEnabled = !!isAutomationOn('friend_bad');
@@ -921,7 +927,7 @@ async function checkFriends(options = {}) {
   // 惰性 require 规避循环依赖，但不吞异常——函数缺失必须当场暴露。
   if (isCheckingFriends || !userState.gid || !shouldRun) return false;
   if (require('./friend-auto-bad').isAutoBadRunning()) return false;
-  // 静默时段不再挡偷菜；帮助/捣乱在时段内直接歇着
+  // 每日静默已由入口的统一暂停门覆盖；此处保持帮助/捣乱的独立复查。
   if (inFriendQuietHours() && !doSteal) return false;
 
   // 权威读取代次：本轮摘要读取/访问结算/警告聚合都以它为所有者令牌
@@ -933,6 +939,9 @@ async function checkFriends(options = {}) {
   checkDailyReset();
 
   try {
+    if (options.linkedTarget) {
+      return await visitLinkedFarm(options.linkedTarget, userState, accountId, roundSeq, placeholderOwner);
+    }
     // 抢收快路径：有到点的盯梢目标（临近成熟/催熟）→ 跳过好友列表刷新直接进门，
     // 省掉一次全量 getAllFriends 往返，抢的是这几百毫秒
     if (onlySteal) {
@@ -940,16 +949,19 @@ async function checkFriends(options = {}) {
       const dueWatches = getDueWatchFriends().filter((w) =>
         w.gid && w.gid !== userState.gid && !fastBlacklist.has(w.gid)
       );
-      if (dueWatches.length > 0 && canOperate(0x2714)) {
+      if (dueWatches.length > 0) {
         placeholderOwner.phase = 'visit';
         const tally = { steal: 0, water: 0, weed: 0, bug: 0, putBug: 0, putWeed: 0 };
+        let visited = 0;
         for (const target of dueWatches) {
-          if (roundSeq !== friendReadLifecycleSeq || !canOperate(0x2714) || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+          if (roundSeq !== friendReadLifecycleSeq || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+          if (getPauseRemainMs(accountId) > 0) break;
           const targetPreEnter = preEnter && Number(preEnter.gid) === Number(target.gid)
             ? preEnter
             : null;
           let result = null;
           try {
+            visited++;
             result = await visitFriendForSteal(target, tally, userState.gid, accountId, { preEnter: targetPreEnter });
           } catch { }
           applyStealVisitResult(target.gid, result, Date.now(), { lifecycleSeq: roundSeq });
@@ -963,7 +975,7 @@ async function checkFriends(options = {}) {
             module: 'friend',
             event: '好友巡查循环',
             result: 'ok',
-            visited: dueWatches.length,
+            visited,
             summary: [`偷${tally.steal}`],
           });
         }
@@ -1002,7 +1014,7 @@ async function checkFriends(options = {}) {
     if (checkingPlaceholder === placeholderOwner) placeholderOwner.phase = 'summary';
 
     // ---- 摘要读取（两个入口共享读取门；跳过不延期、不刷新成功时间）----
-    if (isSummaryReadBlocked()) {
+    if (getPauseRemainMs(accountId) > 0 || isSummaryReadBlocked()) {
       return dispatchedGids.size > 0;
     }
     summaryReadPending = true;
@@ -1141,6 +1153,7 @@ async function checkFriends(options = {}) {
     // （在途访问互斥保持，由本占位的 finally 按所有者令牌释放）。
     if (checkingPlaceholder === placeholderOwner) placeholderOwner.phase = 'visit';
     const tally = { steal: 0, water: 0, weed: 0, bug: 0, putBug: 0, putWeed: 0 };
+    let visited = 0;
 
     // Steal — 好友之间只留极短间隔，不走种植那种长延迟
     if (stealTargets.length > 0 && doSteal) {
@@ -1149,10 +1162,12 @@ async function checkFriends(options = {}) {
       // 避免这些预期失败累计进异常降速阈值；请求预算和进门预算保持不变。
       require('./request-governor').setContentionMode(true, Date.now() + 60_000);
       for (const target of stealTargets) {
-        if (roundSeq !== friendReadLifecycleSeq || !canOperate(0x2714) || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break; // 10004 = steal
+        if (roundSeq !== friendReadLifecycleSeq || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+        if (getPauseRemainMs(accountId) > 0) break;
         const targetPreEnter = preEnter && Number(preEnter.gid) === Number(target.gid) ? preEnter : null;
         let result = null;
         try {
+          visited++;
           result = await visitFriendForSteal(target, tally, userState.gid, userState.accountId, { preEnter: targetPreEnter });
         } catch {
           // Skip individual failures
@@ -1178,7 +1193,9 @@ async function checkFriends(options = {}) {
     if (helpTargets.length > 0 && doHelp) {
       for (const target of helpTargets) {
         if (roundSeq !== friendReadLifecycleSeq || stealIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+        if (getPauseRemainMs(accountId) > 0) break;
         try {
+          visited++;
           const result = await visitFriendForHelp(
             target, tally, userState.gid, userState.accountId,
             ignoreExpLimit, helpExpReached
@@ -1198,7 +1215,7 @@ async function checkFriends(options = {}) {
 
     // Bad (put weeds/insects)
     if (roundSeq !== friendReadLifecycleSeq) return false;
-    if (doBad && !isFriendBadPaused()) {
+    if (doBad && getPauseRemainMs(accountId) <= 0 && !isFriendBadPaused()) {
       log('好友', '开始自动放虫放草', {
         module: 'friend',
         event: '开始自动放虫放草',
@@ -1246,6 +1263,7 @@ async function checkFriends(options = {}) {
 
         for (let i = 0; i < topTargets.length; i++) {
           if (roundSeq !== friendReadLifecycleSeq) return false;
+          if (getPauseRemainMs(accountId) > 0) break;
           const target = topTargets[i];
           if (!canOperateBad()) {
             log('好友', '放虫放草次数已用完，停止执行', {
@@ -1256,6 +1274,7 @@ async function checkFriends(options = {}) {
           }
 
           try {
+            visited++;
             const result = await visitFriend(target, tally, userState.gid, userState.accountId);
             applyStealVisitResult(target.gid, result, Date.now(), { lifecycleSeq: roundSeq });
             if (roundSeq !== friendReadLifecycleSeq) return false;
@@ -1287,7 +1306,6 @@ async function checkFriends(options = {}) {
     if (tally.putBug > 0) summary.push(`放虫${tally.putBug}`);
     if (tally.putWeed > 0) summary.push(`放草${tally.putWeed}`);
 
-    const visited = stealTargets.length + helpTargets.length;
     if (summary.length > 0) {
       log('好友', `巡查完成 → ${summary.join('/')}`, {
         module: 'friend',
@@ -1404,6 +1422,15 @@ function refreshFriendCheckLoop(delayMs = 0) {
 
 // ===== Friend application handling =====
 
+function deferFriendApplicationsDuringQuiet() {
+  const remaining = getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '');
+  if (remaining <= 0) return false;
+  if (friendLoopRunning) {
+    friendScheduler.setTimeoutTask('friend_check_bootstrap_applications', remaining, () => checkAndAcceptApplications());
+  }
+  return true;
+}
+
 function onFriendApplicationReceived(applications) {
   const names = applications
     .map(app => app.name || `GID:${toNum(app.gid)}`)
@@ -1416,6 +1443,7 @@ function onFriendApplicationReceived(applications) {
     );
   }
 
+  if (deferFriendApplicationsDuringQuiet()) return;
   const minLevel = getAutoAcceptFriendMinLevel();
   let toAccept = applications;
 
@@ -1433,12 +1461,14 @@ function onFriendApplicationReceived(applications) {
   if (toAccept.length === 0) return;
 
   const gids = toAccept.map(app => toNum(app.gid));
-  acceptFriendsWithRetry(gids);
+  return acceptFriendsWithRetry(gids, { automatic: true });
 }
 
 async function checkAndAcceptApplications() {
+  if (deferFriendApplicationsDuringQuiet()) return;
   try {
     const reply = await getApplications();
+    if (deferFriendApplicationsDuringQuiet()) return;
     const apps = reply.applications || [];
     if (apps.length === 0) return;
 
@@ -1464,13 +1494,14 @@ async function checkAndAcceptApplications() {
     if (toAccept.length === 0) return;
 
     const gids = toAccept.map(app => toNum(app.gid));
-    await acceptFriendsWithRetry(gids);
+    await acceptFriendsWithRetry(gids, { automatic: true });
   } catch {
     // Ignore application check errors
   }
 }
 
-async function acceptFriendsWithRetry(gids) {
+async function acceptFriendsWithRetry(gids, options = {}) {
+  if (options.automatic === true && deferFriendApplicationsDuringQuiet()) return;
   if (gids.length === 0) return;
 
   try {
@@ -1481,7 +1512,9 @@ async function acceptFriendsWithRetry(gids) {
       const names = friends
         .map(f => f.name || f.remark || `GID:${toNum(f.gid)}`)
         .join(', ');
-      log('申请', `已同意 ${friends.length} 人: ${names}`);
+      log('好友', `已同意 ${friends.length} 人: ${names}`, {
+        module: 'friend', event: '自动同意好友', result: 'ok', count: friends.length,
+      });
 
       // Sync accepted GIDs to known friends list
       const newGids = friends
@@ -1520,6 +1553,7 @@ async function acceptFriendsWithRetry(gids) {
 
         // Refresh friends list cache
         clearFriendsListCache();
+        if (options.automatic === true && deferFriendApplicationsDuringQuiet()) return;
         try {
           await getFriendsList(true);
           log('申请', '已刷新好友列表', {
@@ -1543,6 +1577,7 @@ async function acceptFriendsWithRetry(gids) {
  * Run a one-time "bad" operation on startup to put weeds/insects on friends' farms.
  */
 async function runBadOnceOnStartup(force = false) {
+  if (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return;
   if (!force && badExecutedOnStartup) return;
 
   const badEnabled = isAutomationOn('friend_bad');
@@ -1561,13 +1596,29 @@ async function runBadOnceOnStartup(force = false) {
   const accountId = process.env.FARM_ACCOUNT_ID || '';
   const label = force ? '开启自动捣乱后立即执行' : '启动时放虫放草';
 
-  log('好友', `========== ${label}开始 ==========`, {
-    module: 'friend',
-    event: `${label}开始`,
-  });
-
   try {
+    checkDailyReset();
+    if (canOperateBad() && !getOperationLimits()[BAD_SHARED_OPERATION_ID]) {
+      const { operation_limits: limits } = await require('./farm-api').getAllLands();
+      if (getPauseRemainMs(accountId) > 0) return;
+      // The farm read normally updates the cache through its registered callback.
+      if (!getOperationLimits()[BAD_SHARED_OPERATION_ID]) updateOperationLimits(limits);
+    }
+    if (!canOperateBad()) {
+      log('好友', `${label}跳过：今日放虫放草次数已用完`, {
+        module: 'friend',
+        event: '放虫放草次数用完',
+        processedCount: 0,
+      });
+      return;
+    }
+
+    log('好友', `========== ${label}开始 ==========`, {
+      module: 'friend',
+      event: `${label}开始`,
+    });
     const allFriendsReply = await getAllFriends();
+    if (getPauseRemainMs(accountId) > 0) return;
     const rawFriends = extractReplyFriends(allFriendsReply);
 
     if (rawFriends.length === 0) {
@@ -1621,6 +1672,7 @@ async function runBadOnceOnStartup(force = false) {
     let processedCount = 0;
 
     for (let i = 0; i < topTargets.length; i++) {
+      if (getPauseRemainMs(accountId) > 0) break;
       const target = topTargets[i];
       if (!canOperateBad()) {
         log('好友', `放虫放草次数已用完，停止执行。已处理 ${processedCount} 个好友`, {
@@ -1669,7 +1721,7 @@ async function runBadOnceOnStartup(force = false) {
       await randomDelay(500, 1500);
     }
 
-    badExecutedOnStartup = true;
+    if (getPauseRemainMs(accountId) <= 0) badExecutedOnStartup = true;
 
     const summary = [];
     if (tally.putBug > 0) summary.push(`放虫${tally.putBug}`);
@@ -1909,7 +1961,7 @@ function announceWatchlist(rawFriends, watchlistSet, { now, myGid, blacklist }) 
  * 重点监控好友主动巡田：wx 等平台的好友摘要不带 ripe_time_sec，
  * 只有进门读地块才有精确成熟时刻与施肥证据（fertLeft/nudged/matureAt）。
  * 节奏：>122 分钟、未知或无作物 5-8min 一次；≤122 分钟 45-75s 一次；
- * ≤60s 交给 PREARM 到点抢收。只有确认施肥趋势才由 HOT 秒级追踪。
+ * ≤60s 交给 PREARM 到点抢收。在线时沿既有快档处理，不再推断施肥趋势。
  * 只对重点好友生效，次数远低于帮助巡查的全列表频率。
  */
 // 在线快档需要亚秒级 tick：循环重挂时取最近一个好友的到期时刻（钳在
@@ -2039,6 +2091,8 @@ async function watchlistPollTick() {
     const now = Date.now();
     const blacklist = new Set(getFriendBlacklist(accountId));
     for (const gid of gids) {
+      // 只约束下一个目标，已发起的访问仍可完成。
+      if (!watchlistPollLoopArmed || getPauseRemainMs(accountId) > 0) break;
       if (ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
       if (gid === userState.gid || blacklist.has(gid)) continue;
       if ((watchlistPollNextAt.get(gid) || 0) > now) continue;
@@ -2078,6 +2132,7 @@ async function watchlistPollTick() {
       if (tally.steal > 0) {
         try { await sellAllFruits(); } catch { }
       }
+      if (!watchlistPollLoopArmed) break;
       const visitedAt = Date.now();
       // 失败时仍可信的 knownRipeAt 继续决定档位：观察窗内保持 45-75s，
       // 未知/窗口外退慢档。
@@ -2376,3 +2431,50 @@ module.exports = {
   getFriendReadStateForTests,
   resetFriendReadStateForTests,
 };
+
+function bindFriendSessionState() {
+  if (friendLoopRunning) {
+    setOperationLimitsCallback(updateOperationLimits);
+    networkEvents.on('friendApplicationReceived', onFriendApplicationReceived);
+  }
+  friendScheduler.bindTimeoutTask('friend_check_loop', friendCheckLoop);
+  friendScheduler.bindTimeoutTask('friend_check_bootstrap_applications', checkAndAcceptApplications);
+  friendScheduler.bindTimeoutTask('watchlist_poll', watchlistPollTick);
+  friendScheduler.bindTimeoutTask('presence_poll', presencePollTick);
+}
+
+// Persistent-session data capsule. No handles, functions or in-flight work.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  const { registerDataState, restoreContainer } = require('./business-state');
+  registerDataState('services/friend-orchestrator.js', () => ({ isCheckingFriends, watchlistVisitInFlight, friendLoopRunning, externalSchedulerMode, badExecutedOnStartup, consecutiveBadFailureCount, dogInfoBootstrapAttempted, dogInfoBootstrapReadyAt, nextFriendStealDueAtMs, friendSummaryDueByGid, friendReadLifecycleSeq, summaryReadGate, summaryDueActionCache, nextWatchlistStealDueAtMs, lastWatchlistKey, watchlistWindowAnnounced, watchlistPollNextAt, watchlistPollRipeAt, watchlistNames, watchlistPollLoopArmed, lastRipeRefreshAt, watchlistPauseRows, watchlistEntryEpochs, watchlistConsumedOpSeq, watchlistStateSeeded, lastWatchlistStatePush, lastInteractActivityAt, presencePollArmed, presenceBaselineLogged }), value => {
+      isCheckingFriends = value.isCheckingFriends;
+      watchlistVisitInFlight = value.watchlistVisitInFlight;
+      friendLoopRunning = value.friendLoopRunning;
+      externalSchedulerMode = value.externalSchedulerMode;
+      badExecutedOnStartup = value.badExecutedOnStartup;
+      consecutiveBadFailureCount = value.consecutiveBadFailureCount;
+      dogInfoBootstrapAttempted = value.dogInfoBootstrapAttempted;
+      dogInfoBootstrapReadyAt = value.dogInfoBootstrapReadyAt;
+      nextFriendStealDueAtMs = value.nextFriendStealDueAtMs;
+      restoreContainer(friendSummaryDueByGid, value.friendSummaryDueByGid);
+      friendReadLifecycleSeq = value.friendReadLifecycleSeq;
+      restoreContainer(summaryReadGate, value.summaryReadGate);
+      restoreContainer(summaryDueActionCache, value.summaryDueActionCache);
+      nextWatchlistStealDueAtMs = value.nextWatchlistStealDueAtMs;
+      lastWatchlistKey = value.lastWatchlistKey;
+      restoreContainer(watchlistWindowAnnounced, value.watchlistWindowAnnounced);
+      restoreContainer(watchlistPollNextAt, value.watchlistPollNextAt);
+      restoreContainer(watchlistPollRipeAt, value.watchlistPollRipeAt);
+      restoreContainer(watchlistNames, value.watchlistNames);
+      watchlistPollLoopArmed = value.watchlistPollLoopArmed;
+      lastRipeRefreshAt = value.lastRipeRefreshAt;
+      restoreContainer(watchlistPauseRows, value.watchlistPauseRows);
+      restoreContainer(watchlistEntryEpochs, value.watchlistEntryEpochs);
+      watchlistConsumedOpSeq = value.watchlistConsumedOpSeq;
+      watchlistStateSeeded = value.watchlistStateSeeded;
+      lastWatchlistStatePush = value.lastWatchlistStatePush;
+      lastInteractActivityAt = value.lastInteractActivityAt;
+      presencePollArmed = value.presencePollArmed;
+      presenceBaselineLogged = value.presenceBaselineLogged;
+  }, { idle: () => !isCheckingFriends && !watchlistVisitInFlight && !checkingPlaceholder, bind: bindFriendSessionState, });
+}

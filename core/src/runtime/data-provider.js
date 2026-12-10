@@ -4,6 +4,7 @@ const {
     resolveAccountId: resolveAccountIdByList
 } = require('../services/account-resolver');
 const { getSchedulerRegistrySnapshot } = require('../services/scheduler');
+const { bindingIdentity } = require('./session-registry');
 
 /**
  * 创建数据提供器 —— 封装对 Worker 的 API 调用，供 Admin Server 使用
@@ -50,23 +51,63 @@ function createDataProvider(deps) {
         return findAccountByRef(getAllAccountList(), ref);
     }
 
+    const connectionRecoveryGeneration = new Map();
+    function invalidateConnectionRecovery(id) {
+        connectionRecoveryGeneration.set(id, (connectionRecoveryGeneration.get(id) || 0) + 1);
+    }
+
+    function enableAccountAutoLogin(accountId) {
+        store.addOrUpdateAccount({ id: accountId, autoLogin: true });
+        if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(accountId);
+    }
+
     // 超时配置
     const FRIEND_TIMEOUT = { _timeoutMs: 180000 };       // 3分钟
     const SYNC_TIMEOUT = { _timeoutMs: 180000 };          // 3分钟
     const DOG_INFO_TIMEOUT = { _timeoutMs: 600000 };     // 10分钟
+    const panelWorkerIds = new WeakMap();
+    let panelWorkerSequence = 0;
+
+    function persistClearedLogs(previousRuntime, previousAccounts) {
+        if (!deps.persistLogHistory) return;
+        try { if (deps.persistLogHistory()) return; } catch {}
+        globalLogs.splice(0, globalLogs.length, ...previousRuntime);
+        accountLogs.splice(0, accountLogs.length, ...previousAccounts);
+        throw new Error('日志清除未能保存，请稍后重试');
+    }
 
     return {
+        getGamePanelReadScope: (ref) => {
+            const id = resolveAccountId(ref); const account = findAccount(id); const worker = workers[id];
+            if (!account || !worker || worker.status?.connection?.connected !== true) throw new Error('账号连接状态未知');
+            if (!panelWorkerIds.has(worker)) panelWorkerIds.set(worker, ++panelWorkerSequence);
+            const facts = worker.process?.sessionFacts;
+            if (worker.process?.persistentSession && (facts?.game?.connected !== true || facts?.business?.ready !== true)) throw new Error('账号业务尚未就绪');
+            return JSON.stringify([id, bindingIdentity(account), panelWorkerIds.get(worker),
+                facts?.host?.hostId || '', facts?.game?.connectionEpoch || '', facts?.game?.loginEpoch || '', facts?.business?.epoch || '']);
+        },
+        feedDog: (ref, request) => callWorkerApi(resolveAccountId(ref), 'feedDog', request),
+        getDogReadPanel: (ref) => callWorkerApi(resolveAccountId(ref), 'getDogReadPanel'),
+        getCollectionReadPanel: (ref) => callWorkerApi(resolveAccountId(ref), 'getCollectionReadPanel'),
+        prepareWxRestart: deps.prepareWxRestart,
+        validateWxRestart: deps.validateWxRestart,
+        cancelWxRestart: deps.cancelWxRestart,
         /** 获取账号运行状态 */
         getStatus: (ref) => {
             const id = resolveAccountId(ref);
             if (!id) return buildDefaultStatus('');
 
             const worker = workers[id];
-            if (!worker || !worker.status) return buildDefaultStatus(id);
+            if (!worker || !worker.status) return worker?.process?.persistentSession
+                ? { ...buildDefaultStatus(id), connection: { connected: undefined, state: 'unknown' } } : buildDefaultStatus(id);
 
             return {
                 ...buildDefaultStatus(id),
                 ...normalizeStatusForPanel(worker.status, id, worker.name),
+                sessionUpgrade: worker.process?.persistentSession ? {
+                    requiresRescan: worker.process.sessionFacts?.game?.requestPolicy?.supported !== true,
+                    requestPolicy: worker.process.sessionFacts?.game?.requestPolicy || null,
+                } : null,
                 wsError: worker.wsError || null
             };
         },
@@ -99,12 +140,15 @@ function createDataProvider(deps) {
         clearLogs: (ref) => {
             const normalized = normalizeAccountRef(ref);
             const id = resolveAccountId(ref);
+            const previousRuntime = globalLogs.slice();
+            const previousAccounts = accountLogs.slice();
 
             if (!normalized || normalized === 'all') {
                 const clearedRuntimeLogs = globalLogs.length;
                 const clearedAccountLogs = accountLogs.length;
                 globalLogs.length = 0;
                 accountLogs.length = 0;
+                persistClearedLogs(previousRuntime, previousAccounts);
                 return {
                     cleared: 'all',
                     clearedRuntimeLogs,
@@ -136,6 +180,7 @@ function createDataProvider(deps) {
             result.clearedRuntimeLogs = runtimeLogsBefore - globalLogs.length;
             result.clearedAccountLogs = accountLogsBefore - accountLogs.length;
             result.cleared = result.clearedRuntimeLogs + result.clearedAccountLogs;
+            persistClearedLogs(previousRuntime, previousAccounts);
             return { ...result, accountId: id };
         },
 
@@ -148,14 +193,25 @@ function createDataProvider(deps) {
         clearBreaker: (ref) => callWorkerApi(resolveAccountId(ref), 'clearBreaker'),
         getDogSkillGiftStatus: (ref) => callWorkerApi(resolveAccountId(ref), 'getDogSkillGiftStatus'),
         claimDogSkillGifts: (ref) => callWorkerApi(resolveAccountId(ref), 'claimDogSkillGifts'),
+        refreshScheduledRipen: (ref) => {
+            const id = resolveAccountId(ref);
+            return id && workers[id] ? callWorkerApi(id, 'refreshScheduledRipen') : null;
+        },
         doFarmOp: (ref, op) => callWorkerApi(resolveAccountId(ref), 'doFarmOp', op),
         buyFertilizer: (ref, type, count) => callWorkerApi(resolveAccountId(ref), 'buyFertilizer', type, count),
         checkAndBuyFertilizer: (ref, opts) => callWorkerApi(resolveAccountId(ref), 'checkAndBuyFertilizer', opts),
-        fertilizeLand: (ref, landId) => callWorkerApi(resolveAccountId(ref), 'fertilizeLand', landId),
+        fertilizeLand: (ref, landId, fertilizerType = 'organic') => callWorkerApi(resolveAccountId(ref), 'fertilizeLand', landId, fertilizerType),
         removePlant: (ref, landId) => callWorkerApi(resolveAccountId(ref), 'removePlant', landId),
         removeAllPlants: (ref) => callWorkerApi(resolveAccountId(ref), 'removeAllPlants'),
         getShopInfo: (ref, shopId) => callWorkerApi(resolveAccountId(ref), 'getShopInfo', shopId),
-        buyGoods: (ref, shopId, goodsId, count) => callWorkerApi(resolveAccountId(ref), 'buyGoods', shopId, goodsId, count),
+        // 面板手动购买：携带 confirmed 报价快照走唯一写守护（对象载荷）；
+        // 旧图鉴链路的 (goodsId, num, price) 三元组继续原样透传。
+        buyGoods: (ref, shopId, goodsId, count) => {
+            if (shopId && typeof shopId === 'object' && !Array.isArray(shopId)) {
+                return callWorkerApi(resolveAccountId(ref), 'buyGoods', shopId);
+            }
+            return callWorkerApi(resolveAccountId(ref), 'buyGoods', shopId, goodsId, count);
+        },
         doAnalytics: (ref, days) => callWorkerApi(resolveAccountId(ref), 'getAnalytics', days),
 
         // ========== Friend API ==========
@@ -177,26 +233,56 @@ function createDataProvider(deps) {
 
         // ========== 仓库 ==========
         useItem: (ref, itemId, count, uid) => callWorkerApi(resolveAccountId(ref), 'useItem', itemId, count, uid),
-        sellItems: (ref, items) => callWorkerApi(resolveAccountId(ref), 'sellItems', items),
+        // 面板手动出售（对象载荷 {items, prices, quoteFingerprint, explicitBatch}）
+        // 走唯一写守护；旧数组载荷继续原样透传。
+        sellItems: (ref, items) => {
+            if (items && !Array.isArray(items) && typeof items === 'object') {
+                return callWorkerApi(resolveAccountId(ref), 'sellItems', items);
+            }
+            return callWorkerApi(resolveAccountId(ref), 'sellItems', items);
+        },
 
         // ========== 每日礼包 ==========
         getDailyGifts: (ref) => callWorkerApi(resolveAccountId(ref), 'getDailyGiftOverview'),
 
         // ========== Mall ==========
         getMallGoods: (ref) => callWorkerApi(resolveAccountId(ref), 'getMallGoods'),
-        buyMallGoods: (ref, goodsId, count) => callWorkerApi(resolveAccountId(ref), 'buyMallGoods', goodsId, count),
+        getMallCatalog: (ref) => callWorkerApi(resolveAccountId(ref), 'getMallCatalog'),
+        getMonthCardPanel: (ref) => callWorkerApi(resolveAccountId(ref), 'getMonthCardPanel'),
+        buyMallGoods: (ref, goodsId, count) => {
+            if (goodsId && typeof goodsId === 'object' && !Array.isArray(goodsId)) {
+                return callWorkerApi(resolveAccountId(ref), 'buyMallGoods', goodsId);
+            }
+            return callWorkerApi(resolveAccountId(ref), 'buyMallGoods', goodsId, count);
+        },
         getMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'getMysteryShop'),
         buyMysteryShopGoods: (ref, npcId) => callWorkerApi(resolveAccountId(ref), 'buyMysteryShopGoods', npcId),
         abandonMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'abandonMysteryShop'),
 
+        getRanchFriend: (ref, host) => callWorkerApi(resolveAccountId(ref), 'getRanchFriend', host, { _timeoutMs: 25000 }),
+        getRanchCleanOperation: (ref, id) => callWorkerApi(resolveAccountId(ref), 'getRanchCleanOperation', id),
+        reportRanchFriendPanel: ref => callWorkerApi(resolveAccountId(ref), 'reportRanchFriendPanel', { _timeoutMs: 25000 }),
+        getRanchState: (ref, view, shopId) => callWorkerApi(resolveAccountId(ref), 'getRanchState', view, shopId, { _timeoutMs: 25000 }),
+        getRanchAutomation: ref => callWorkerApi(resolveAccountId(ref), 'getRanchAutomation'),
+        setRanchAutomation: (ref, value) => callWorkerApi(resolveAccountId(ref), 'setRanchAutomation', value),
+        prepareRanchAction: (ref, action, input) => callWorkerApi(resolveAccountId(ref), 'prepareRanchAction', action, input, { _timeoutMs: 25000 }),
+        operateRanch: (ref, id) => callWorkerApi(resolveAccountId(ref), 'operateRanch', id, { _timeoutMs: 25000 }),
+        cancelRanchAction: (ref, id) => callWorkerApi(resolveAccountId(ref), 'cancelRanchAction', id),
+        acknowledgeRanch: (ref, id) => callWorkerApi(resolveAccountId(ref), 'acknowledgeRanch', id),
+
         // ========== Activity ==========
+        getSweetPotatoReadScope: ref => callWorkerApi(resolveAccountId(ref), 'getSweetPotatoReadScope', { _timeoutMs: 2500 }),
+        getSweetPotatoActivity: (ref, scope) => callWorkerApi(resolveAccountId(ref), 'getSweetPotatoActivity', scope, { _timeoutMs: 45000 }),
+        runSweetPotatoTrade: (ref, action, params, scope) => callWorkerApi(resolveAccountId(ref), 'runSweetPotatoTrade', action, params, scope, { _timeoutMs: 90000 }),
         getActivityDiscoveryList: (ref) => callWorkerApi(resolveAccountId(ref), 'getActivityDiscoveryList'),
         getOfficialAnnouncements: (ref) => callWorkerApi(resolveAccountId(ref), 'getOfficialAnnouncements'),
+        // 只读双箱邮件快照与一次有界更新证据采集（Worker 侧 60s 缓存共享）
+        getEmailSnapshot: (ref, options) => callWorkerApi(resolveAccountId(ref), 'getEmailSnapshot', options || {}, { _timeoutMs: 30000 }),
+        getGameUpdateEvidence: (ref, options) => callWorkerApi(resolveAccountId(ref), 'getGameUpdateEvidence', options || {}, { _timeoutMs: 120000 }),
         getActivityGroupSnapshot: (ref, activityId, uid = '') => callWorkerApi(resolveAccountId(ref), 'getActivityGroupSnapshot', activityId, uid),
         // 奶茶热销中（S4）：默认只读快照 + 显式查询 + 面板手动操作
-        getMilkTeaActivity: (ref) => callWorkerApi(resolveAccountId(ref), 'getMilkTeaActivity'),
-        queryMilkTeaActivity: (ref, kind, params) => callWorkerApi(resolveAccountId(ref), 'queryMilkTeaActivity', kind, params),
-        operateMilkTea: (ref, action, input) => callWorkerApi(resolveAccountId(ref), 'operateMilkTea', action, input),
+        getSolarCalendar: (ref) => callWorkerApi(resolveAccountId(ref), 'getSolarCalendar'),
+        operateSolarCalendar: (ref, action, input) => callWorkerApi(resolveAccountId(ref), 'operateSolarCalendar', action, input),
         // S3 萌宠 / 秋祈良愿 / 快乐不独享已随 S4 轮换下架（2026-10-15 退役）：
         // getBearActivity/getWishActivity/getHappyShareActivity/operatePetDiary/
         // operateSeasonWish 转发与对应 Worker case 一并移除，旧链路不可达。
@@ -222,7 +308,9 @@ function createDataProvider(deps) {
             const id = resolveAccountId(ref);
             if (!id) throw new Error('Missing x-account-id');
             const s = settings && typeof settings === 'object' ? settings : {};
+            if (s.requestPolicy !== undefined) require('../services/request-policy').validateRequestPolicy(s.requestPolicy);
             const patch = {
+                requestPolicy: s.requestPolicy,
                 plantingStrategy: s.plantingStrategy !== undefined ? s.plantingStrategy : s.strategy,
                 preferredSeedId: s.preferredSeedId !== undefined ? s.preferredSeedId : s.seedId,
                 prioritize2x2Crops: s.prioritize2x2Crops,
@@ -243,6 +331,8 @@ function createDataProvider(deps) {
                 autoAcceptFriendMinLevel: s.autoAcceptFriendMinLevel,
                 bagSeedPriority: s.bagSeedPriority,
                 bagSeedKnownIds: s.bagSeedKnownIds,
+                bagSeedSkip: s.bagSeedSkip,
+                shopWhenBagSeedsSkipped: s.shopWhenBagSeedsSkipped,
                 bagSeedFallbackStrategy: s.bagSeedFallbackStrategy,
             };
             store.applyConfigSnapshot(patch, { accountId: id });
@@ -252,6 +342,7 @@ function createDataProvider(deps) {
                 scheduleAutoCodeRefresh(id);
             }
             return {
+                requestPolicy: store.getConfigSnapshot(id).requestPolicy,
                 strategy: store.getPlantingStrategy(id),
                 preferredSeed: store.getPreferredSeed(id),
                 prioritize2x2Crops: store.getPrioritize2x2Crops(id),
@@ -271,6 +362,8 @@ function createDataProvider(deps) {
                 goldenBugRoundLimit: store.getConfigSnapshot(id).goldenBugRoundLimit,
                 autoAcceptFriendMinLevel: store.getAutoAcceptFriendMinLevel(id),
                 bagSeedPriority: store.getBagSeedPriority(id),
+                bagSeedSkip: store.getBagSeedSkip(id),
+                shopWhenBagSeedsSkipped: store.getShopWhenBagSeedsSkipped(id),
                 bagSeedFallbackStrategy: store.getBagSeedFallbackStrategy(id),
                 configRevision: rev
             };
@@ -278,7 +371,9 @@ function createDataProvider(deps) {
 
         invalidateAccountCredentialTasks: (ref) => {
             const id = resolveAccountId(ref);
-            if (id && typeof stopAutoCodeRefresh === 'function') stopAutoCodeRefresh(id);
+            if (id) invalidateConnectionRecovery(id);
+            if (id && typeof deps.invalidateWxCredentialTasks === 'function') deps.invalidateWxCredentialTasks(id);
+            else if (id && typeof stopAutoCodeRefresh === 'function') stopAutoCodeRefresh(id);
         },
 
         saveAutoCodeRefresh: async (ref, config) => {
@@ -289,12 +384,79 @@ function createDataProvider(deps) {
             return { autoCodeRefresh: data };
         },
 
-        refreshAccountCode: async (ref, reason) => {
+        recoverAccountConnection: async (ref, options) => {
+            const id = resolveAccountId(ref);
+            let account = findAccount(id || ref);
+            if (!account) return { state: 'missing' };
+            if (account.autoLogin === false) {
+                if (options?.resumeLogin !== true || account.platform !== 'wx') return { state: 'paused' };
+                enableAccountAutoLogin(account.id);
+                account = findAccount(id);
+                if (account?.autoLogin !== true || account.platform !== 'wx') return { state: 'cancelled' };
+            }
+            const stamp = value => JSON.stringify([value ? bindingIdentity({ ...value, sessionGeneration: '' }) : '',
+                value?.ownerId, value?.userId, value?.uin, value?.openId, value?.credentialGeneration, value?.autoLogin]);
+            const captured = stamp(account);
+            const sessionGeneration = account.sessionGeneration;
+            const generation = connectionRecoveryGeneration.get(id);
+            const isLoginCurrent = () => connectionRecoveryGeneration.get(id) === generation
+                && stamp(findAccount(id)) === captured;
+            const isCurrent = () => isLoginCurrent() && findAccount(id)?.sessionGeneration === sessionGeneration;
+            // Replacing a verified offline host rotates the session generation itself.
+            const offline = { state: 'offline', connected: false, isCurrent, isLoginCurrent };
+            const legacy = workers[id];
+            if (legacy && !legacy.process?.persistentSession) {
+                const legacyProcess = legacy.process;
+                if (legacy.stopping || !legacyProcess || typeof callWorkerApi !== 'function') return { state: 'unknown' };
+                let local;
+                try { local = await callWorkerApi(id, 'getLocalConnectionState'); }
+                catch { return { state: 'unknown' }; }
+                if (!isCurrent() || workers[id] !== legacy || legacy.process !== legacyProcess || legacy.stopping)
+                    return { state: 'cancelled' };
+                if (local?.state === 'online' && local.connected === true)
+                    return local.businessReady === true ? { state: 'restored', connected: true, businessReady: true }
+                        : { state: 'unhealthy', connected: true };
+                if (local?.state === 'offline' && local.connected === false) return offline;
+                return { state: 'unknown' };
+            }
+            if (typeof deps.tryAdoptAccountSession !== 'function') return { state: 'unknown' };
+            let result;
+            try { result = await deps.tryAdoptAccountSession(account, { connectedOnly: true, isCurrent }); }
+            catch { return { state: 'unknown' }; }
+            if (!isCurrent()) return { state: 'cancelled' };
+            if (result?.state === 'adopted') {
+                const facts = result.facts;
+                const current = workers[id];
+                const live = current?.process?.sessionFacts;
+                if (!current || current.stopping || !current.process?.persistentSession
+                    || current.process.businessInitialized !== true || !live?.host || !facts?.host)
+                    return { state: 'cancelled' };
+                const knownFault = current.process.businessFaultEpoch;
+                if (live.game?.connected !== true || live.game.terminal === true || live.business?.ready !== true
+                    || (knownFault && knownFault === live.business.epoch))
+                    return { state: 'unhealthy', connected: live.game?.connected === true };
+                const identity = value => JSON.stringify([value.host.hostId, value.host.pid, value.host.starttime,
+                    value.game?.connectionEpoch, value.game?.loginEpoch,
+                    value.business?.epoch, value.business?.commit, value.business?.sourceFingerprint]);
+                if (identity(live) !== identity(facts)) return { state: 'cancelled' };
+                if (facts.game?.connected === true && facts.game.terminal !== true && facts.business?.ready === true)
+                    return { state: 'restored', connected: true, businessReady: true };
+                return { state: 'unhealthy', connected: live.game?.connected === true };
+            }
+            if (['absent', 'offline'].includes(result?.state)) return offline;
+            return { state: ['disabled', 'cancelled', 'unhealthy'].includes(result?.state) ? result.state : 'unknown',
+                ...(result?.facts?.game?.connected === true ? { connected: true } : {}) };
+        },
+
+        refreshAccountCode: async (ref, reason, options) => {
             const id = resolveAccountId(ref);
             if (!id) throw new Error('Missing x-account-id');
             if (typeof refreshAccountCode !== 'function') throw new Error('自动刷新服务不可用');
-            const ok = await refreshAccountCode(id, reason || 'manual');
-            return { ok };
+            const ok = options
+                ? await refreshAccountCode(id, reason || 'manual', options)
+                : await refreshAccountCode(id, reason || 'manual');
+            if (ok && typeof ok === 'object') return ok;
+            return { ok, ...(!ok && typeof needsWxRescan === 'function' && needsWxRescan(id) === true ? { needScan: true } : {}) };
         },
 
         // 自助扫码「授权已保存但换码/启动未收口」时的自动恢复排程：沿既有
@@ -360,57 +522,82 @@ function createDataProvider(deps) {
         // 自助扫码已换发并落盘新 Code，直接沿现有 Worker 路径恢复，避免再次换码。
         // startWorker 是纯取值器（true=已拉起 / false=拒绝），必须如实透传：
         // 不能把「新授权已保存」冒充成「账号已启动」（2026-10-04 授权后未登录事故）。
-        startAccountFromSavedWxCode: (ref, expectedCode) => {
+        startAccountFromSavedWxCode: (ref, expectedCode, expectedGeneration, observeAttempt) => {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account || account.platform !== 'wx' || !account.loginBuffer
-                || !expectedCode || account.code !== expectedCode) return false;
-            store.addOrUpdateAccount({ id: account.id, autoLogin: true });
-            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id);
-            return startWorker(findAccount(id || ref) || account);
+                || !expectedCode || account.code !== expectedCode
+                || (expectedGeneration !== undefined && (account.credentialGeneration !== expectedGeneration || account.autoLogin === false))) return false;
+            enableAccountAutoLogin(account.id);
+            const latest = findAccount(id || ref) || account;
+            if (typeof observeAttempt !== 'function') return startWorker(latest);
+            return startWorker(latest, {
+                onWorkerRegistered: worker => {
+                    const ownsWorker = () => workers[id] === worker;
+                    observeAttempt({
+                        ownsWorker,
+                        confirmRecovery: async isCurrent => {
+                            if (!ownsWorker() || !isCurrent() || worker.stopping || worker.process?.recoverableAttach === true
+                                || worker.process?.attachFailed !== true || typeof deps.tryAdoptAccountSession !== 'function') return;
+                            // This only verifies/adopts a host. A held lock or unknown host must remain in place.
+                            await deps.tryAdoptAccountSession(latest, {
+                                connectedOnly: true,
+                                isCurrent: () => ownsWorker() && isCurrent(),
+                            });
+                        },
+                    });
+                },
+            });
         },
 
         startAccount: async (ref) => {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
-            store.addOrUpdateAccount({ id: account.id, autoLogin: true });
-            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id);
+            enableAccountAutoLogin(account.id);
             const latest = findAccount(id || ref) || account;
+            if (typeof deps.tryAdoptAccountSession === 'function') {
+                const adoption = await deps.tryAdoptAccountSession(latest);
+                if (adoption.state === 'adopted'
+                    && (!latest.credentialGeneration || adoption.facts?.game?.loginCredentialGeneration === latest.credentialGeneration)) return true;
+                if (!['adopted', 'absent'].includes(adoption.state)) return false;
+            }
             if (latest.platform === 'wx' && latest.loginBuffer && typeof refreshAccountCode === 'function') {
                 const refreshed = await refreshAccountCode(latest.id, 'manual_start');
                 if (refreshed) return true;
             }
-            startWorker(latest);
-            return true;
+            return await startWorker(latest);
         },
 
         stopAccount: (ref) => {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
-            if (id) stopWorker(id);
-            return true;
+            invalidateConnectionRecovery(id);
+            if (account.loginType === 'mengka_nt') store.addOrUpdateAccount({ id: account.id, autoLogin: false });
+            const result = id ? stopWorker(id) : null;
+            return result && typeof result.then === 'function' ? result.then(() => true) : true;
         },
 
         holdAccountOffline: (ref) => {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
+            invalidateConnectionRecovery(id);
             store.addOrUpdateAccount({ id: account.id, autoLogin: false });
             if (typeof stopAutoCodeRefresh === 'function') stopAutoCodeRefresh(account.id);
-            if (id) stopWorker(id);
-            return true;
+            const result = id ? stopWorker(id) : null;
+            return result && typeof result.then === 'function' ? result.then(() => true) : true;
         },
 
-        restartAccount: (ref) => {
+        restartAccount: (ref, options) => {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
             // restartWorker：true/false = 同步 startWorker 的结果；undefined = 重启
             // 已排队（等旧进程退出后拉起）。原样透传，调用方据此区分「已提交
             // 重连」与「真正启动」，绝不把排队冒充已连接。
-            return restartWorker(account);
+            return restartWorker(account, options);
         },
 
         isAccountRunning: (ref) => {

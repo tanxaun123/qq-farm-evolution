@@ -102,9 +102,9 @@ function makeHarness(t, options = {}) {
   ].map(name => [name, codec]));
   const network = { ...realNetwork, isConnected: () => state.connected,
     getUserState: () => ({ gid: 80001, accountId: 'synthetic-budget-account' }),
-    networkEvents: new EventEmitter(), sendMsgAsync: async (service, method, payload) => {
+    networkEvents: new EventEmitter(), sendMsgAsync: async (service, method, payload, timeout) => {
       const input = JSON.parse(Buffer.from(payload).toString());
-      state.attempts.push({ service, method, input, at: clock.now });
+      state.attempts.push({ service, method, input, at: clock.now, ...(timeout !== undefined && { timeout }) });
       let reply;
       if (['GetGameFriends', 'SyncAll', 'GetAll'].includes(method)) {
         if (state.summaryHandler) reply = await state.summaryHandler(method, input);
@@ -118,7 +118,10 @@ function makeHarness(t, options = {}) {
         else if (state.enterMode === 'budget') throw governed();
         else if (state.enterMode === 'ordinary') throw new Error('synthetic enter failure');
         else reply = { lands: [], at_home: false };
-      } else if (method === 'CheckCanOperate') reply = { can_operate: state.remoteCan, can_steal_num: 2 };
+      } else if (method === 'CheckCanOperate') {
+        if (state.precheckHook) await state.precheckHook();
+        reply = { can_operate: state.remoteCan, can_steal_num: 2 };
+      }
       else if (method === 'Leave') reply = {};
       else throw new Error(`unexpected mock transport method ${  method}`);
       state.sends.push({ method, at: clock.now });
@@ -153,7 +156,7 @@ function makeHarness(t, options = {}) {
   const activity = new Proxy({ noteEnterPresence: () => ({ onlineEdge: false }), resolveFriendDisplayName: (_gid, name) => name },
     { get: (obj, key) => obj[key] || (() => false) });
   const limits = {
-    checkDailyReset: () => {}, canOperate: () => state.canOperate, canOperateBad: () => false,
+    checkDailyReset: () => {}, canOperate: options.canOperate || (() => state.canOperate), canOperateBad: () => false,
     getCanGetHelpExp: () => true, getHelpAutoDisabledByLimit: () => false, updateOperationLimits: () => {},
     getRemainingTimes: () => state.canOperate ? 99 : 0, getBadRemainingTimes: () => 99,
     canGetExpByCandidates: () => true, setCanGetHelpExp: () => {},
@@ -336,6 +339,22 @@ test('QQ partial neutral vs governed partial, multiple swallowed refusals advanc
   assert.equal(h.state.composites.length, 3);
   assert.equal(h.state.attempts.length, 10);
   assert.equal(h.state.sends.length, 3);
+});
+
+test('bounded QQ roster stops before the next batch or legacy fallback after its caller deadline', async t => {
+  const h = makeHarness(t, { platform: 'qq' });
+  h.state.known = Array.from({ length: 70 }, (_, index) => 83001 + index);
+  h.state.summaryHandler = () => {
+    h.clock.now += 1000;
+    return { game_friends: [dueFriend(83001, 100)] };
+  };
+  const deadline = h.clock.now + 750;
+  await assert.rejects(h.api.getAllFriends(false, null, () => {
+    const remaining = deadline - h.clock.now;
+    if (remaining <= 0) throw new Error('fixture deadline');
+    return remaining;
+  }), /fixture deadline/);
+  assert.deepEqual(h.state.attempts.map(row => [row.method, row.timeout]), [['GetGameFriends', 750]]);
 });
 
 for (const platform of ['qq', 'wechat']) test(`${platform  } actual composite observer reports exactly once on success, failure and encoder-before-send failure`, async t => {
@@ -539,21 +558,76 @@ test('own last-ten-second protection and real unified pause prevent new friend r
   assert.equal(h.state.composites.length, 0); assert.equal(h.state.visits.length, 0);
 });
 
-test('existing quiet-hour help protection retains explicit steal path and quotas', async t => {
-  const h = makeHarness(t); h.state.canOperate = false;
+for (const scenario of ['ok', 'wrong farm', 'changed crop', 'revoked', 'inconclusive', 'not in roster', 'already stolen']) {
+  test(`linked maturity notification: ${scenario}`, async t => {
+    const h = makeHarness(t);
+    const gid = 81001;
+    let current = true;
+    const wireGuard = { role: 'visitor', smallId: 'sub', mainId: 'main', linkId: 'fixture' };
+    const linkedTarget = { gid, landIds: new Set([1]), crops: { 1: '701/1/100' }, current: () => current, wireGuard };
+    h.state.summaryMode = 'success';
+    h.state.friends = [dueFriend(scenario === 'not in roster' ? 81002 : gid, 0, { steal_plant_num: 3 })];
+    const lands = [1, 2].map(id => ({ id, plant: { id: 701, season: 1, stealable: true,
+      stealers: scenario === 'already stolen' ? [80001] : [],
+      phases: [{ phase: 6, begin_time: scenario === 'changed crop' ? 200 : 100 }] } }));
+    h.state.enterGate = { promise: Promise.resolve({ basic: { gid: scenario === 'wrong farm' ? 81002 : gid }, lands }) };
+    h.state.analyzer = { stealable: [1, 2], stealableInfo: [{ landId: 1, name: 'fixture' }] };
+    h.state.precheckHook = async () => {
+      if (scenario === 'revoked') current = false;
+      if (scenario === 'inconclusive') throw Object.assign(new Error('fixture'), { isServerBusinessError: true, serverErrorCode: 1000020 });
+    };
+    await h.orchestrator.checkFriends({ onlySteal: true, linkedTarget });
+    if (scenario === 'ok') {
+      assert.equal(h.state.harvests.length, 1);
+      assert.deepEqual([...h.state.harvests[0].lands], [1]);
+    } else assert.equal(h.state.harvests.length, 0);
+  });
+}
+
+test('a local communication budget rejection on entry sends no harvest request', async t => {
+  const h = makeHarness(t); h.state.enterMode = 'budget';
   seed(h, [dueFriend(81001, 0, { steal_plant_num: 1 })]);
   await h.orchestrator.checkFriends({ onlySteal: true });
-  assert.equal(h.state.visits.length, 0, 'quota guard precedes cache visit');
-  h.state.canOperate = true; h.state.enterMode = 'budget';
-  await h.orchestrator.checkFriends({ onlySteal: true });
-  assert.equal(h.state.visits.length, 1, 'due target still dispatches during active summary gate');
+  assert.equal(h.state.visits.length, 1);
+  assert.deepEqual(h.state.harvests, []);
 });
 
+for (const pathKind of ['summary', 'cached', 'watch', 'server-denied']) {
+  test(`insect limit exhausted: ${pathKind} harvest eligibility`, async t => {
+    const limits = require('../src/services/friend-operation-limits');
+    const h = makeHarness(t, { canOperate: limits.canOperate });
+    const gid = 81001;
+    const op = limits.PUT_BUG_OPERATION_ID;
+    limits.updateOperationLimits([{ id: op, day_times: 100, day_times_lt: 100 }]);
+    assert.equal(limits.canOperate(op), false);
+    h.state.remoteCan = pathKind !== 'server-denied';
+    const lands = [1, 2, 3].map(id => ({ id, plant: { id: 1, stealable: true, phases: [{ phase: 4 }] } }));
+    h.state.enterGate = { promise: Promise.resolve({ lands }) };
+    h.state.analyzer = { stealable: [1, 2, 3], stealableInfo: lands.map(({ id }) => ({ landId: id, name: '合成果实' })) };
+    const friend = dueFriend(gid, 0, { steal_plant_num: 3 });
+    if (pathKind === 'watch') {
+      h.watch.watchFriend(gid, friend.name, { now: h.clock.now, ripeAt: h.clock.now + 1000, mode: 'prearm' });
+      h.clock.now = h.watch.getNextWatchDueAt();
+    } else if (pathKind === 'cached') {
+      seed(h, [friend]);
+    } else {
+      h.state.summaryMode = 'success';
+      h.state.friends = [friend];
+    }
+    await h.orchestrator.checkFriends({ onlySteal: true });
+    assert.deepEqual(h.state.visits.map(v => v.gid), [gid]);
+    assert.equal(h.state.attempts.filter(a => a.method === 'CheckCanOperate').length, 1);
+    // The fixture server grants two of three eligible plots, or explicitly denies the visit.
+    assert.deepEqual(h.state.harvests.map(v => [...v.lands]), h.state.remoteCan ? [[1, 2]] : []);
+    assert.equal(limits.canOperate(op), false);
+  });
+}
+
 test('valid pre-enter reply is reused once and actual CheckCanOperate/batch per-land fallback preserved', async t => {
-  const h = makeHarness(t); const now = h.clock.now;
+  const h = makeHarness(t); h.state.priorities = [81001]; h.watch.setPriorityGids([81001]); const now = h.clock.now;
   const lands = [1, 2].map(id => ({ id, plant: { id: 1, stealable: true, steal_num: 1, phases: [{ phase: 4 }] } }));
   h.state.analyzer = { stealable: [1, 2], stealableInfo: [{ landId: 1, name: '合成果实' }, { landId: 2, name: '合成果实' }] };
-  h.state.stealHandler = (_gid, ids) => { if (ids.length > 1) throw new Error('expected batch competition'); return {}; };
+  h.state.stealHandler = (_gid, ids) => { if (ids.length > 1) throw Object.assign(new Error('expected batch competition'), { isServerBusinessError: true, serverErrorCode: 12345 }); return {}; };
   const tally = { steal: 0, water: 0, weed: 0, bug: 0, putBug: 0, putWeed: 0 };
   const result = await h.visit.visitFriendForSteal({ gid: 81001, name: '合成好友' }, tally, 80001, 'synthetic-budget-account',
     { preEnter: { gid: 81001, enteredAt: now, epochAtSend: 7, enterReply: { lands } } });
@@ -586,7 +660,7 @@ test('precise land wall clock survives missing and zero summary maturity and dis
   assert.equal(h.state.composites.length, 1);
 });
 
-for (const mode of ['prearm', 'hot']) test(`actual ${  mode.toUpperCase()  } watcher dispatch adds zero summary wait during refusal gate`, async t => {
+for (const mode of ['prearm']) test(`actual ${  mode.toUpperCase()  } watcher dispatch adds zero summary wait during refusal gate`, async t => {
   const h = makeHarness(t);
   await h.orchestrator.checkFriends({ onlySteal: true }); const gate = stateOf(h).gate;
   h.watch.watchFriend(81001, '合成好友', { now: h.clock.now, ripeAt: h.clock.now + 1000, mode, reason: 'synthetic trusted evidence' });
@@ -600,10 +674,10 @@ for (const mode of ['prearm', 'hot']) test(`actual ${  mode.toUpperCase()  } wat
 });
 
 test('actual visit retryNeeded retains original 90-second evidence and future land observation updates wall clock', async t => {
-  const h = makeHarness(t); const sec = h.clock.now / 1000;
+  const h = makeHarness(t); h.state.priorities = [81001]; const sec = h.clock.now / 1000;
   seed(h, [dueFriend(81001, 0, { steal_plant_num: 1 })]); const first = stateOf(h).actionCache[0];
   h.state.analyzer = { stealable: [1], stealableInfo: [{ landId: 1, name: '合成果实' }] };
-  h.state.stealHandler = () => { throw new Error('expected competition'); };
+  h.state.stealHandler = () => { throw Object.assign(new Error('expected competition'), { isServerBusinessError: true, serverErrorCode: 12345 }); };
   const enter = deferred(); enter.resolve({ lands: [{ id: 1, plant: { id: 100, stealable: true, steal_num: 1, phases: [{ begin_time: sec - 10 }, { begin_time: sec - 1 }] } }] });
   h.state.enterGate = enter;
   await h.orchestrator.checkFriends({ onlySteal: true });
@@ -633,7 +707,10 @@ test('real own absolute timer chain starts harvest at maturity plus 30-80ms desp
     pauseRemainMsNow: () => h.state.pause, getWs: () => ({ readyState: 1 }), log: () => {}, armStealWake: () => {},
     harvestOwnAtMaturity: async () => { calls.push(h.clock.now); h.state.ownDue = 0; return { harvestedCount: 1 }; },
   };
-  const entry = vm.runInNewContext(`${src.slice(from, to)  }\n;({armOwnHarvestGuard,clearOwnHarvestGuard})`, sandbox, { filename: 'worker.js#actual-own-timer' });
+  const callbackAt = src.indexOf('async function onTimer_own_harvest_guard(');
+  assert.ok(callbackAt >= 0);
+  const timerCallback = src.slice(callbackAt, src.indexOf('\n}', callbackAt) + 2);
+  const entry = vm.runInNewContext(`${src.slice(from, to)}\n${timerCallback}\n;({armOwnHarvestGuard,clearOwnHarvestGuard})`, sandbox, { filename: 'worker.js#actual-own-timer' });
   try {
     entry.armOwnHarvestGuard(); const task = tasks.get('own_harvest_guard');
     assert.ok(task.delay >= 2030 && task.delay <= 2080);
@@ -648,19 +725,22 @@ function realGovernedSender(governor, state) {
   const from = src.indexOf('function sendMsgAsync('); const to = src.indexOf('// ============ 消息处理', from);
   assert.ok(from > 0 && to > from);
   const timers = new Map();
-  const sandbox = { requestGovernor: governor, GOVERNED_BUDGET_REASONS: new Set(['budget_total', 'budget_method']),
+  const sandbox = { userState: { gid: 42 }, requestGovernor: governor, GOVERNED_BUDGET_REASONS: new Set(['budget_total', 'budget_method']),
     process: { env: { FARM_ACCOUNT_ID: 'synthetic-budget-account' } },
-    getStoreModule: () => ({ getPauseRemainMs: () => 0 }),
-    ws: { readyState: 1 }, WebSocket: { OPEN: 1 }, pendingCallbacks: new Map(), clientSeq: 1, Date,
+    getStoreModule: () => ({ getWirePauseRemainMs: () => 0 }), sessionAuthorityError: () => null,
+    ws: { readyState: 1 }, WebSocket: { OPEN: 1 }, pendingCallbacks: new Map(), clientSeq: 1, nextRequestId: 0, Date,
+    requestGeneration: 0, requestsStopping: false, networkStopped: false,
+    activeRequests: new Map(), performance: { now: () => 0 },
     networkScheduler: { setTimeoutTask: (key, delay, fn) => timers.set(key, { delay, fn }), clear: key => timers.delete(key) },
-    isConnected: () => true, sendMsg: async (_service, method, _body, callback) => {
-      state.actualSends.push(method); callback(null, Buffer.alloc(0), {}); return true;
+    isConnected: () => true, sendWithContext: async (_service, method, _body, request) => {
+      state.actualSends.push(method); request.sent = true; request.finish(null, Buffer.alloc(0), {}); return true;
     },
   };
-  const pauseFrom = src.indexOf('function businessPauseError(');
-  const pauseTo = src.indexOf('async function sendMsg(', pauseFrom);
-  assert.ok(pauseFrom > 0 && pauseTo > pauseFrom);
-  const send = vm.runInNewContext(`${src.slice(pauseFrom, pauseTo)}\n${src.slice(from, to)  }\n;sendMsgAsync`, sandbox, { filename: 'network.js#actual-governor-constructor' });
+  const helpers = ['businessPauseError', 'createSendContext'].map(name => {
+    const start = src.indexOf(`function ${name}(`); const end = src.indexOf('\n}', start);
+    assert.ok(start > 0 && end > start); return src.slice(start, end + 2);
+  }).join('\n');
+  const send = vm.runInNewContext(`${helpers}\n${src.slice(from, to)}\n;sendMsgAsync`, sandbox, { filename: 'network.js#actual-governor-constructor' });
   return { send, timers };
 }
 
@@ -714,4 +794,11 @@ test('fixture cleanup runs after a deliberate body failure and restores all real
   })(), /deliberate fixture body failure/);
   assert.equal(liveHarnesses.has(h), false); assert.equal(h.orchestrator.isFriendVisitBusy(), false);
   assert.deepEqual(fingerprint(), before);
+});
+
+test('retired fertilizer HOT cannot dispatch an extra visit during a summary refusal gate', async t => {
+  const h = makeHarness(t); await h.orchestrator.checkFriends({ onlySteal: true }); const before = stateOf(h).gate;
+  assert.equal(h.watch.watchFriend(81001, '合成好友', { now: h.clock.now, ripeAt: h.clock.now + 1000, mode: 'hot', reason: 'fertilizer_count_decreased' }), false);
+  assert.equal(h.watch.getNextWatchDueAt(), 0); await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.equal(h.state.visits.length, 0); assert.equal(h.state.composites.length, 1); assert.deepEqual(stateOf(h).gate, before);
 });

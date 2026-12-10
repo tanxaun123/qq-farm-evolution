@@ -10,10 +10,12 @@ const { getCurrentPhase } = require('./farm-land-analyzer');
 // ─── 常量 ───
 
 /** 全部可施肥土地类型 */
-const ALL_FERTILIZER_LAND_TYPES = ['purple', 'gold', 'black', 'red', 'normal'];
+const { DEFAULT_FERTILIZER_LAND_TYPES, SUPPORTED_FERTILIZER_LAND_TYPES: ALL_FERTILIZER_LAND_TYPES,
+  getLandTypeByLevel } = require('../config/land-types');
 
 /** 土地类型中文标签 */
 const FERTILIZER_LAND_TYPE_LABELS = {
+  blue: '蓝晶土地',
   purple: '紫土地',
   gold: '金土地',
   black: '黑土地',
@@ -154,29 +156,14 @@ function getFinalStageLands(lands, options = {}) {
     if (!landId) continue;
 
     const plant = land.plant;
-    if (!plant || !Array.isArray(plant.phases) || plant.phases.length === 0) continue;
+    // 服务端只返回当前阶段及后续阶段，成熟前一阶段应恰好剩两条记录。
+    if (!plant || !Array.isArray(plant.phases) || plant.phases.length !== 2) continue;
+    if (!plant.phases[0] || !plant.phases[1] || toTimeSec(plant.phases[1].begin_time) <= 0) continue;
 
     const currentPhase = getCurrentPhase(plant.phases, false, '', plant.id);
-    if (!currentPhase) continue;
-
-    const currentPhaseValue = toNum(currentPhase.phase);
-    if (currentPhaseValue === PlantPhase.DEAD) continue;
-    if (currentPhaseValue === PlantPhase.MATURE) continue;
-
-    const orderedPhases = plant.phases
-      .map((phase, index) => ({
-        phase,
-        index,
-        beginTime: toTimeSec(phase && phase.begin_time)
-      }))
-      .filter(item => item.beginTime > 0)
-      .sort((a, b) => (a.beginTime - b.beginTime) || (a.index - b.index));
-
-    const matureIndex = orderedPhases.findIndex(item => toNum(item.phase && item.phase.phase) === PlantPhase.MATURE);
-    if (matureIndex <= 0) continue;
-
-    const currentIndex = orderedPhases.findIndex(item => item.phase === currentPhase);
-    if (currentIndex !== matureIndex - 1) continue;
+    if ([PlantPhase.UNKNOWN, PlantPhase.MATURE, PlantPhase.DEAD].includes(currentPhase.phase)) continue;
+    const nextPhase = getCurrentPhase(plant.phases.slice(1), false, '', plant.id);
+    if (nextPhase.phase !== PlantPhase.MATURE) continue;
 
     if (organicOnly && Object.hasOwn(plant, 'left_inorc_fert_times')) {
       const left = toNum(plant.left_inorc_fert_times);
@@ -190,18 +177,9 @@ function getFinalStageLands(lands, options = {}) {
 }
 
 /** 根据等级获取土地类型 */
-function getLandTypeByLevel(level) {
-  const lv = toNum(level);
-  if (lv === 5) return 'purple';   // 紫土地
-  if (lv === 4) return 'gold';     // 金土地
-  if (lv === 3) return 'black';    // 黑土地
-  if (lv === 2) return 'red';      // 红土地
-  return 'normal';
-}
-
 /** 标准化施肥土地类型列表 */
 function normalizeFertilizerLandTypes(types) {
-  const input = Array.isArray(types) ? types : ALL_FERTILIZER_LAND_TYPES;
+  const input = Array.isArray(types) ? types : DEFAULT_FERTILIZER_LAND_TYPES;
   const result = [];
   for (const t of input) {
     const normalized = String(t || '').trim().toLowerCase();
@@ -217,7 +195,6 @@ function filterLandIdsByTypes(landIds, landTypeMap, allowedTypes) {
   const ids = Array.isArray(landIds) ? landIds : [];
   const typeSet = new Set(normalizeFertilizerLandTypes(allowedTypes));
   if (typeSet.size === 0) return [];
-  if (typeSet.size === ALL_FERTILIZER_LAND_TYPES.length) return [...ids];
 
   const result = [];
   for (const landId of ids) {
@@ -239,7 +216,7 @@ function formatFertilizerLandTypes(types) {
  * 根据配置执行施肥
  * @param {number[]} explicitLandIds - 指定地块 ID（空数组则自动获取）
  * @param {object} options - { reason, skipNormal }
- * @returns {{ normal: number, organic: number }}
+ * @returns {{ normal: number, organic: number }} 已执行的两类施肥计数
  */
 async function runFertilizerByConfig(explicitLandIds = [], options = {}) {
   const automation = getAutomation() || {};
@@ -301,9 +278,7 @@ async function runFertilizerByConfig(explicitLandIds = [], options = {}) {
     }
   }
 
-  const isAllTypes = landTypes.length === ALL_FERTILIZER_LAND_TYPES.length;
-
-  if (landTypeMap.size === 0 && !isAllTypes) {
+  if (landTypeMap.size === 0) {
     logWarn('施肥', `${label}：无法确认土地类型，已跳过本轮施肥`, {
       module: 'farm', event: eventLabel, result: 'skip', reason, landTypes
     });

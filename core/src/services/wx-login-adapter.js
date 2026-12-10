@@ -22,7 +22,7 @@ const service_1 = require("./wx-login/service");
  * 微信登录适配层（vxcode 风格接口）
  * 内部实现：纯 Node 进程内应用宝协议（wx-login service，MMTLS）
  */
-const { getAccounts, addOrUpdateAccount } = require('../models/store');
+const { getAccounts, addOrUpdateAccount, ensureAccountSessionMetadata } = require('../models/store');
 const logger = (0, logger_1.createModuleLogger)('wx-login-adapter');
 // 农场小游戏 appid（与 ACE 反作弊 tsdk MINI_PROGRAM_APP_ID 一致）
 const TARGET_APP_ID = 'wx5306c5978fdb76e4';
@@ -66,8 +66,8 @@ function credentialFailureDiagnostic(error) {
     const source = asRecord(error);
     const stage = ['oauth_callback', 'refresh_token', 'login_buffer', 'issue_code'].includes(source.wxStage)
         ? source.wxStage : 'unknown';
-    return { stage, code: Number.isInteger(source.wxCode) ? source.wxCode : null,
-        tokenRefreshSucceeded: source.tokenRefreshSucceeded === true };
+    return { stage, upstreamStatus: Number.isInteger(source.wxCode) ? source.wxCode : null,
+        refreshStageCompleted: source.tokenRefreshSucceeded === true };
 }
 function persistCredentialFields(accountId, updates) {
     try {
@@ -446,16 +446,31 @@ async function issueFarmCode(openid, options = {}) {
             code = await wxLogin.issueCode({ loginBuffer }, TARGET_APP_ID);
         }
         catch (issueError) {
+            if (!supersededByGuard()) return { Success: false, superseded: true, Message: '请求已取消或被更新的扫码取代' };
             const msg = errorMessage(issueError);
             if (refreshtoken && shouldRefreshWxCredentialForCodeError(msg)) {
                 try {
                     // refresh 请求使用显式的 openid/access/refresh Cookie，不依赖进程内 OAuth 会话。
-                    const refreshed = await wxLogin.refreshLoginBuffer({ openid: String(openid), refreshtoken, accesstoken, cookies: new Map() });
+                    const refreshed = await wxLogin.refreshLoginBuffer({ openid: String(openid), refreshtoken, accesstoken, cookies: new Map() }, {
+                        shouldContinue: supersededByGuard,
+                        onCredentialsRefreshed: async (checkpoint) => {
+                            const credentialCurrent = typeof options.credentialGuard === 'function'
+                                ? options.credentialGuard() : supersededByGuard();
+                            if (!credentialCurrent) throw new Error('请求已被更新的扫码取代');
+                            if (account) persistCredentialFields(account.id, {
+                                refreshtoken: checkpoint.refreshtoken, accesstoken: checkpoint.accesstoken,
+                                ...buildCredentialMetadata(checkpoint, account, false),
+                            });
+                            if (sessionEntry) Object.assign(sessionEntry, checkpoint);
+                        },
+                    });
                     loginBuffer = refreshed.loginBuffer;
                     refreshtoken = refreshed.refreshtoken;
                     accesstoken = refreshed.accesstoken || accesstoken;
                     credentialMetadata = buildCredentialMetadata(refreshed, account || sessionEntry || {}, true);
-                    if (!supersededByGuard()) {
+                    const credentialCurrent = typeof options.credentialGuard === 'function'
+                        ? options.credentialGuard() : supersededByGuard();
+                    if (!credentialCurrent) {
                         return { Success: false, superseded: true, Message: '请求已被更新的扫码取代' };
                     }
                     // Token rotation has already happened upstream. Persist the complete
@@ -474,6 +489,7 @@ async function issueFarmCode(openid, options = {}) {
                             sessionEntry.refreshTokenObservedAt = Date.now();
                         sessionEntry.credentialLastSuccessAt = Date.now();
                     }
+                    if (!supersededByGuard()) return { Success: false, superseded: true, Message: '请求已取消或被更新的扫码取代' };
                     try {
                         code = await wxLogin.issueCode({ loginBuffer }, TARGET_APP_ID);
                     } catch (error) {
@@ -607,20 +623,51 @@ async function getAccountAvatar(openid) {
  * 微信凭证主动保活：用账号 refreshtoken 刷新 loginBuffer + token。
  * 调度层按服务端 expires_in 只在即将过期时调用；这里只负责一次原子滚动与持久化。
  */
-async function keepWxCredentialAlive(acc) {
-    const account = asRecord(acc);
+async function keepWxCredentialAlive(acc, { shouldStart } = {}) {
+    let account = asRecord(acc);
     if (!account.wxid || !account.refreshtoken || !account.loginBuffer) {
         return { Success: false, Message: '缺少微信凭证（refreshtoken/loginBuffer），请重新扫码登录', definitive: true };
     }
     return withAccountCredentialLock(account.wxid, account.id, async () => {
-        const latestAccount = findAccountByWxid(account.wxid, account.id) || account;
+        const cancelled = { Success: false, superseded: true, Message: '微信账号绑定已变更或任务已取消' };
+        const currentAccount = () => {
+            const current = findAccountByWxid(account.wxid, account.id);
+            return current?.platform === 'wx' && account.platform === 'wx'
+                && current.username === account.username
+                && current.credentialGeneration === account.credentialGeneration ? current : null;
+        };
+        const isActive = () => {
+            const current = currentAccount();
+            return !!current && current.autoLogin !== false && shouldStart?.() !== false;
+        };
+        let latestAccount = currentAccount();
+        if (!isActive()) return cancelled;
+        if (!latestAccount.loginBuffer || !latestAccount.refreshtoken) return cancelled;
+        if (!latestAccount.credentialGeneration && typeof ensureAccountSessionMetadata === 'function') {
+            const initialized = ensureAccountSessionMetadata(latestAccount.id);
+            if (!initialized) return cancelled;
+            account = initialized;
+            latestAccount = initialized;
+        }
+
         try {
             const refreshed = await wxLogin.refreshLoginBuffer({
                 openid: String(latestAccount.wxid),
                 refreshtoken: String(latestAccount.refreshtoken),
                 accesstoken: String(latestAccount.accesstoken || ''),
                 cookies: new Map(),
+            }, {
+                shouldContinue: isActive,
+                onCredentialsRefreshed: async (checkpoint) => {
+                    // A completed rotation remains usable only for the same authorization.
+                    if (!currentAccount()) throw new Error(cancelled.Message);
+                    persistCredentialFields(account.id, {
+                        refreshtoken: checkpoint.refreshtoken, accesstoken: checkpoint.accesstoken,
+                        ...buildCredentialMetadata(checkpoint, latestAccount, false),
+                    });
+                },
             });
+            if (!isActive()) return cancelled;
             if (typeof addOrUpdateAccount === 'function') {
                 addOrUpdateAccount({
                     id: account.id,
@@ -642,6 +689,7 @@ async function keepWxCredentialAlive(acc) {
             };
         }
         catch (error) {
+            if (!currentAccount()) return cancelled;
             const rotatedError = asRotatedCredentialError(error);
             if ((rotatedError.refreshtoken || rotatedError.accesstoken) && typeof addOrUpdateAccount === 'function') {
                 addOrUpdateAccount({
@@ -651,6 +699,7 @@ async function keepWxCredentialAlive(acc) {
                     ...buildCredentialMetadata(rotatedError, latestAccount, false),
                 });
             }
+            if (!isActive()) return cancelled;
             const message = humanizeWxCodeError(rotatedError.message);
             logger.warn('keepWxCredentialAlive failed', credentialFailureDiagnostic(rotatedError));
             return {

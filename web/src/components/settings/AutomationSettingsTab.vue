@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import type { SellFruitScope } from '@/stores/setting'
 import { computed, ref } from 'vue'
+import ScheduledRipenCard from '@/components/settings/ScheduledRipenCard.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSelect from '@/components/ui/BaseSelect.vue'
@@ -10,8 +12,10 @@ interface AutomationSettings {
     farm: boolean
     harvest: boolean
     plant: boolean
+    dog_auto_feed?: boolean
     task: boolean
     sell: boolean
+    sell_fruit_scope: SellFruitScope
     friend: boolean
     farm_push: boolean
     land_upgrade: boolean
@@ -38,6 +42,7 @@ interface AutomationSettings {
   kickoutRelogin: {
     delayMinutes: number
     validUntil: string
+    maxAttempts: number
   }
   fertilizerBuyOrganicCount: number
   fertilizerBuyOrganicThresholdHours: number
@@ -63,11 +68,13 @@ withDefaults(defineProps<{
   fertilizerOptions: { label: string, value: string | number }[]
   title?: string
   saveLabel?: string
+  templateMode?: boolean
   showRunAutoCodeRefresh?: boolean
 }>(), {
   title: '自动控制',
   saveLabel: '保存自动控制',
   showRunAutoCodeRefresh: true,
+  templateMode: false,
 })
 
 const emit = defineEmits<{
@@ -77,6 +84,7 @@ const emit = defineEmits<{
 
 const settings = defineModel<AutomationSettings>('settings', { required: true })
 const autoCodeRefresh = defineModel<AutoCodeRefreshConfig>('autoCodeRefresh', { required: true })
+const includeKickoutRelogin = defineModel<boolean>('includeKickoutRelogin', { default: false })
 
 function toLocalInputValue(d: Date) {
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -137,17 +145,35 @@ const mysteryShopSettingsVisible = ref(false)
         <BaseSwitch v-model="settings.automation.harvest" label="自动收菜" />
         <BaseSwitch v-model="settings.automation.plant" label="自动种菜" />
         <BaseSwitch v-model="settings.automation.task" label="自动做任务" />
-        <BaseSwitch v-model="settings.automation.sell" label="自动卖果实" />
+        <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗（不足 6 小时补 1 份现有狗粮）" />
+        <div class="min-w-0">
+          <BaseSwitch v-model="settings.automation.sell" label="自动卖果实" />
+          <label v-if="settings.automation.sell" class="mt-2 block text-sm text-gray-700 dark:text-gray-200">
+            自动出售范围
+            <select
+              v-model="settings.automation.sell_fruit_scope"
+              aria-describedby="fruit-sale-scope-help"
+              class="mt-1 min-h-11 w-full rounded-md border border-gray-300 bg-white px-2 dark:border-gray-600 dark:bg-gray-800"
+            >
+              <option value="normal">仅普通果实</option>
+              <option value="golden">仅黄金果实</option>
+              <option value="both">普通和黄金果实</option>
+            </select>
+            <span id="fruit-sale-scope-help" class="mt-1 block text-xs text-gray-600 dark:text-gray-300">
+              选择包含黄金果实的范围后，符合出售条件的黄金果实会自动卖出换取金豆豆。
+            </span>
+          </label>
+        </div>
         <BaseSwitch v-model="settings.automation.friend" label="自动好友互动" />
         <BaseSwitch v-model="settings.automation.farm_push" label="推送触发巡田" />
         <BaseSwitch v-model="settings.automation.land_upgrade" label="自动升级土地" />
         <BaseSwitch v-model="settings.automation.fertilizer_gift" label="自动填充化肥" />
         <BaseSwitch v-model="settings.automation.fertilizer_buy_organic" label="自动购买有机化肥" />
         <BaseSwitch v-model="settings.automation.fertilizer_buy_normal" label="自动购买无机化肥" />
-        <div class="w-fit max-w-full inline-flex items-center gap-1.5">
+        <div class="max-w-full w-fit inline-flex items-center gap-1.5">
           <BaseSwitch v-model="settings.automation.mystery_shop_auto_buy" label="自动购买神秘商人商品" />
           <button
-            class="h-7 w-7 inline-grid shrink-0 place-items-center rounded-md text-gray-400 transition hover:bg-gray-100 hover:text-gray-700 dark:text-gray-500 dark:hover:bg-gray-700 dark:hover:text-gray-200"
+            class="inline-grid h-7 w-7 shrink-0 place-items-center rounded-md text-gray-400 transition hover:bg-gray-100 dark:text-gray-500 hover:text-gray-700 dark:hover:bg-gray-700 dark:hover:text-gray-200"
             type="button"
             title="设置允许使用的货币"
             aria-label="设置神秘商人自动购买"
@@ -162,46 +188,70 @@ const mysteryShopSettingsVisible = ref(false)
 
       <Transition name="fade">
         <div v-if="mysteryShopSettingsVisible" class="fixed inset-0 z-50 grid place-items-center bg-gray-950/45 p-4 backdrop-blur-[2px]" @click.self="mysteryShopSettingsVisible = false">
-          <div class="w-full max-w-lg overflow-hidden border border-gray-200 rounded-2xl bg-white shadow-2xl dark:border-gray-700 dark:bg-gray-800">
+          <div class="max-w-lg w-full overflow-hidden border border-gray-200 rounded-2xl bg-white shadow-2xl dark:border-gray-700 dark:bg-gray-800">
             <div class="flex items-start justify-between border-b border-gray-100 px-6 py-5 dark:border-gray-700">
               <div>
                 <div class="flex items-center gap-2">
-                  <span class="h-8 w-8 inline-grid place-items-center rounded-lg bg-amber-50 text-amber-600 dark:bg-amber-900/30 dark:text-amber-300">
+                  <span class="inline-grid h-8 w-8 place-items-center rounded-lg bg-amber-50 text-amber-600 dark:bg-amber-900/30 dark:text-amber-300">
                     <span class="i-carbon-store text-lg" />
                   </span>
-                  <h3 class="text-lg text-gray-900 font-semibold dark:text-gray-100">神秘商人自动购买</h3>
+                  <h3 class="text-lg text-gray-900 font-semibold dark:text-gray-100">
+                    神秘商人自动购买
+                  </h3>
                 </div>
-                <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">选择自动购买时可以使用的货币。</p>
+                <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">
+                  选择自动购买时可以使用的货币。
+                </p>
               </div>
-              <button class="h-8 w-8 inline-grid shrink-0 place-items-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-gray-700 dark:hover:text-gray-200" type="button" aria-label="关闭" @click="mysteryShopSettingsVisible = false">
+              <button class="inline-grid h-8 w-8 shrink-0 place-items-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-gray-700 dark:hover:text-gray-200" type="button" aria-label="关闭" @click="mysteryShopSettingsVisible = false">
                 <span class="i-carbon-close text-xl" />
               </button>
             </div>
-            <div class="space-y-2 px-6 py-5">
+            <div class="px-6 py-5 space-y-2">
               <div class="flex items-center justify-between gap-4 border border-gray-200 rounded-xl px-4 py-3 dark:border-gray-700">
-                <div class="flex min-w-0 items-center gap-3">
-                  <span class="h-9 w-9 inline-grid shrink-0 place-items-center rounded-full bg-yellow-50 text-yellow-600 dark:bg-yellow-900/25 dark:text-yellow-300"><span class="i-carbon-currency-dollar text-lg" /></span>
-                  <div><div class="text-sm text-gray-800 font-medium dark:text-gray-100">金币</div><div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">允许使用金币自动购买</div></div>
+                <div class="min-w-0 flex items-center gap-3">
+                  <span class="inline-grid h-9 w-9 shrink-0 place-items-center rounded-full bg-yellow-50 text-yellow-600 dark:bg-yellow-900/25 dark:text-yellow-300"><span class="i-carbon-currency-dollar text-lg" /></span>
+                  <div>
+                    <div class="text-sm text-gray-800 font-medium dark:text-gray-100">
+                      金币
+                    </div><div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                      允许使用金币自动购买
+                    </div>
+                  </div>
                 </div>
                 <BaseSwitch v-model="settings.automation.mystery_shop_allow_gold" />
               </div>
               <div class="flex items-center justify-between gap-4 border border-gray-200 rounded-xl px-4 py-3 dark:border-gray-700">
-                <div class="flex min-w-0 items-center gap-3">
-                  <span class="h-9 w-9 inline-grid shrink-0 place-items-center rounded-full bg-blue-50 text-blue-600 dark:bg-blue-900/25 dark:text-blue-300"><span class="i-carbon-ticket text-lg" /></span>
-                  <div><div class="text-sm text-gray-800 font-medium dark:text-gray-100">点券</div><div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">允许使用点券自动购买</div></div>
+                <div class="min-w-0 flex items-center gap-3">
+                  <span class="inline-grid h-9 w-9 shrink-0 place-items-center rounded-full bg-blue-50 text-blue-600 dark:bg-blue-900/25 dark:text-blue-300"><span class="i-carbon-ticket text-lg" /></span>
+                  <div>
+                    <div class="text-sm text-gray-800 font-medium dark:text-gray-100">
+                      点券
+                    </div><div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                      允许使用点券自动购买
+                    </div>
+                  </div>
                 </div>
                 <BaseSwitch v-model="settings.automation.mystery_shop_allow_coupon" />
               </div>
               <div class="flex items-center justify-between gap-4 border border-gray-200 rounded-xl px-4 py-3 dark:border-gray-700">
-                <div class="flex min-w-0 items-center gap-3">
-                  <span class="h-9 w-9 inline-grid shrink-0 place-items-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-900/25 dark:text-emerald-300"><span class="i-carbon-crop-health text-lg" /></span>
-                  <div><div class="text-sm text-gray-800 font-medium dark:text-gray-100">金豆豆</div><div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">允许使用金豆豆自动购买</div></div>
+                <div class="min-w-0 flex items-center gap-3">
+                  <span class="inline-grid h-9 w-9 shrink-0 place-items-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-900/25 dark:text-emerald-300"><span class="i-carbon-crop-health text-lg" /></span>
+                  <div>
+                    <div class="text-sm text-gray-800 font-medium dark:text-gray-100">
+                      金豆豆
+                    </div><div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                      允许使用金豆豆自动购买
+                    </div>
+                  </div>
                 </div>
                 <BaseSwitch v-model="settings.automation.mystery_shop_allow_gold_bean" />
               </div>
             </div>
             <div class="flex justify-end border-t border-gray-100 bg-gray-50/70 px-6 py-4 dark:border-gray-700 dark:bg-gray-900/20">
-              <BaseButton class="min-w-24" size="sm" @click="mysteryShopSettingsVisible = false">完成</BaseButton>
+              <BaseButton class="min-w-24" size="sm" @click="mysteryShopSettingsVisible = false">
+                完成
+              </BaseButton>
             </div>
           </div>
         </div>
@@ -222,7 +272,7 @@ const mysteryShopSettingsVisible = ref(false)
             </div>
             <p class="text-xs text-gray-500 dark:text-gray-400">
               <span class="text-amber-700 font-semibold dark:text-amber-300">仅微信账号可用。</span>
-              微信登录凭据会始终约 25-35 分钟滚动保活，在线时不会换 Code、不会重启。本开关只控制真实断线后的自动换 Code 与重登；QQ 账号会跳过。
+              微信登录凭据会持续检查，并按服务端有效期决定续期，在线时不会换 Code、不会重启。本开关只控制真实断线后的自动换 Code 与重登；QQ 账号会跳过。
             </p>
           </div>
 
@@ -252,8 +302,9 @@ const mysteryShopSettingsVisible = ref(false)
         </div>
       </div>
 
-      <div class="border border-gray-200 rounded bg-gray-50/70 p-3 dark:border-gray-700 dark:bg-gray-900/20">
-        <div class="space-y-2">
+      <div class="border border-gray-200 rounded bg-gray-50/70 p-3 space-y-2 dark:border-gray-700 dark:bg-gray-900/20">
+        <BaseSwitch v-if="templateMode" v-model="includeKickoutRelogin" label="将重登延迟纳入默认方案" />
+        <div v-if="!templateMode || includeKickoutRelogin" class="space-y-2">
           <span class="inline-flex items-center gap-1.5 text-sm text-gray-900 font-medium dark:text-gray-100">
             <span class="i-carbon-user-access text-base text-gray-500 dark:text-gray-400" />
             被顶号后自定义重登延迟
@@ -268,6 +319,15 @@ const mysteryShopSettingsVisible = ref(false)
               max="4320"
               placeholder="0=默认规则"
             />
+            <BaseInput
+              v-model.number="settings.kickoutRelogin.maxAttempts"
+              class="sm:w-40"
+              label="每日接管次数上限"
+              type="number"
+              min="0"
+              max="50"
+              placeholder="0=默认 5 次"
+            />
             <div class="flex flex-col gap-1">
               <label class="text-xs text-gray-500 dark:text-gray-400">设置有效期至（过期自动回退默认规则）</label>
               <input
@@ -278,21 +338,21 @@ const mysteryShopSettingsVisible = ref(false)
             </div>
             <button
               type="button"
-              class="rounded bg-gray-100 px-3 py-1.5 text-xs text-gray-600 transition hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+              class="rounded bg-gray-100 px-3 py-1.5 text-xs text-gray-600 transition dark:bg-gray-700 hover:bg-gray-200 dark:text-gray-300 dark:hover:bg-gray-600"
               @click="addKickoutValidMinutes(360)"
             >
               +6小时
             </button>
             <button
               type="button"
-              class="rounded bg-gray-100 px-3 py-1.5 text-xs text-gray-600 transition hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+              class="rounded bg-gray-100 px-3 py-1.5 text-xs text-gray-600 transition dark:bg-gray-700 hover:bg-gray-200 dark:text-gray-300 dark:hover:bg-gray-600"
               @click="addKickoutValidMinutes(1440)"
             >
               +24小时
             </button>
             <button
               type="button"
-              class="rounded bg-gray-100 px-3 py-1.5 text-xs text-gray-600 transition hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+              class="rounded bg-gray-100 px-3 py-1.5 text-xs text-gray-600 transition dark:bg-gray-700 hover:bg-gray-200 dark:text-gray-300 dark:hover:bg-gray-600"
               @click="settings.kickoutRelogin.validUntil = ''"
             >
               不限期
@@ -304,6 +364,7 @@ const mysteryShopSettingsVisible = ref(false)
           <p class="text-xs text-gray-500 dark:text-gray-400">
             留空或填 0 用默认递增退避：5分钟 → 30分钟 → 1小时 → 3小时，当日最多自动接管 5 次。
             设置了延迟且在有效期内时，被顶号后固定按该延迟重登；有效期过了自动回退默认规则。
+            「每日接管次数上限」填 0 表示沿用默认 5 次，最大可调到 50 次，适合长时间无人值守的账号。
           </p>
         </div>
       </div>
@@ -465,17 +526,23 @@ const mysteryShopSettingsVisible = ref(false)
           </div>
         </div>
       </div>
+    </div>
 
-      <div class="flex justify-end gap-2 border-t pt-3 dark:border-gray-700">
-        <BaseButton
-          variant="primary"
-          size="sm"
-          :loading="saving"
-          @click="emit('save')"
-        >
-          {{ saveLabel }}
-        </BaseButton>
-      </div>
+    <ScheduledRipenCard
+      v-if="currentAccountId && !templateMode"
+      :key="String(currentAccountId)"
+      :account-id="String(currentAccountId)"
+    />
+
+    <div v-if="!loading && currentAccountId" class="flex justify-end gap-2 border-t pt-3 dark:border-gray-700">
+      <BaseButton
+        variant="primary"
+        size="sm"
+        :loading="saving"
+        @click="emit('save')"
+      >
+        {{ saveLabel }}
+      </BaseButton>
     </div>
   </div>
 </template>

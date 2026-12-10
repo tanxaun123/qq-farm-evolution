@@ -10,6 +10,7 @@ const { secureRuntimeDataTree } = require('./src/config/runtime-paths');
 // 所有后续运行文件默认只允许当前系统用户读取；并修正既有数据文件权限。
 process.umask(0o077);
 secureRuntimeDataTree();
+require('./src/runtime/optional-module-provider').start();
 
 const {
     startAdminServer,
@@ -19,7 +20,6 @@ const {
 } = require('./src/controllers/admin');
 const { createRuntimeEngine } = require('./src/runtime/runtime-engine');
 const { createModuleLogger } = require('./src/services/logger');
-const { verifyAndRun } = require('./src/services/license');
 
 const mainLogger = createModuleLogger('main');
 const isWorkerProcess = process.env.FARM_WORKER === '1';
@@ -49,17 +49,12 @@ async function bootstrap() {
         return;
     }
 
-    const licenseValid = await verifyAndRun();
-    if (!licenseValid) {
-        console.error('');
-        console.error('[Error] License verification failed, exiting.');
-        console.error('');
-        process.exit(1);
-        return;
-    }
-
     const runtimeEngine = createRuntimeEngine({
         processRef: process,
+        runtimeMode: process.env.FARM_RUNTIME_MODE || require('./src/runtime/session-contract').defaultSessionMode({
+            runtimeRoot: require('node:path').resolve(__dirname, '..'),
+            dataDir: require('./src/config/runtime-paths').getDataDir(), packaged: Boolean(process.pkg),
+        }),
         mainEntryPath: __filename,
         startAdminServer,
         onStatusSync: (accountId, status) => {
@@ -75,6 +70,16 @@ async function bootstrap() {
             emitRealtimeAccountLog(entry);
         },
     });
+
+    let shuttingDown = false;
+    const detach = async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        const timeout = setTimeout(() => process.exit(1), 10000);
+        try { await runtimeEngine.detachAll(); clearTimeout(timeout); process.exit(0); }
+        catch { process.exit(1); }
+    };
+    process.on('SIGTERM', detach); process.on('SIGINT', detach);
 
     runtimeEngine.start({
         startAdminServer: true,

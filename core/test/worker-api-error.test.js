@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), vm = require('node:vm');
-const tmp = fs.realpathSync(os.tmpdir()), prefix = path.resolve(tmp, 'farm-worker-milk-tea-');
+const fs = require('node:fs'); const path = require('node:path'); const os = require('node:os'); const vm = require('node:vm');
+const tmp = fs.realpathSync(os.tmpdir()); const prefix = path.resolve(tmp, 'farm-worker-milk-tea-');
 assert.ok(prefix.startsWith(tmp + path.sep));
 const dataDir = fs.mkdtempSync(prefix); process.env.FARM_DATA_DIR = dataDir;
 test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
@@ -9,11 +9,56 @@ const { loadProto, types } = require('../src/utils/proto');
 const { createScheduler, getSchedulerRegistrySnapshot } = require('../src/services/scheduler');
 const { createWorkerManager } = require('../src/runtime/worker-manager');
 const { createDataProvider } = require('../src/runtime/data-provider');
-const { registerAdminMilkTeaActivityRoutes } = require('../src/controllers/admin-milk-tea-activity-routes');
+const { registerAdminMilkTeaActivityRoutes } = require('./fixtures/admin-milk-tea-activity-routes');
 const { createActivityReadCache } = require('../src/controllers/activity-read-cache');
-const workerSrc = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
 const rejectionOf = promise => promise.then(() => null, err => err);
-function extractWorkerApiSource() {
+
+// 固定营业 UTC 锚（与 milk-tea-operate.test.js 同源，2026-10-20T12:00:00Z）：
+// 仅在测试依赖适配层为真实 milk-tea service 的三个入口注入固定 now（毫秒），
+// 官方公告结算兜底（2026-11-14T16:00:00Z）相对该锚保持未来；真实
+// service/proto codec/Worker handleApiCall/manager/provider/三路由与两种 wire
+// 序列化全部保持原链路，不全局改 Date。
+const ANCHOR_NOW_MS = Math.floor(Date.parse('2026-10-20T12:00:00Z') / 1000) * 1000;
+function withFixedMilkTeaClock(service) {
+  const now = () => ANCHOR_NOW_MS;
+  return {
+    ...service,
+    getMilkTeaActivity: (options = {}) => service.getMilkTeaActivity({ ...options, now }),
+    queryMilkTeaActivity: (kind, params = {}, deps = {}) => service.queryMilkTeaActivity(kind, params, { ...deps, now }),
+    runManualMilkTeaAction: (action, input = {}, deps = {}) => service.runManualMilkTeaAction(action, input, { ...deps, now }),
+  };
+}
+
+for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structuredClone(value)]) test('festival refusal travels through real Worker, manager, provider and route as a business 400', async () => {
+  await loadProto();
+  const ws = { readyState: 1 }; const calls = []; const responses = [];
+  const files = ['../src/utils/network', '../src/services/solar-calendar'].map(require.resolve); const old = files.map(file => [file, require.cache[file]]);
+  require.cache[files[0]] = { exports: { getWs: () => ws, isConnected: () => true, sendMsgAsync: async (_service, method) => {
+    calls.push(method); assert.equal(method, 'GetSolarTermsV2');
+    return { body: types.GetSolarTermsV2Reply.encode({ server_time: Math.floor(Date.now() / 1000), events: [{ id: 401, direct_claimed: true }] }).finish() };
+  } } }; delete require.cache[files[1]];
+  const service = require(files[1]); const { manager, proc, cleanup } = buildManagerHarness();
+  try {
+    const sandbox = { isRunning: true, loginReady: true, friendSyncPaused: false, getWs: () => ws, isConnected: () => true,
+      sendToMaster: message => responses.push(message), log() {}, require: name => {
+        if (name === '../services/solar-calendar') return service;
+        if (name === '../services/operation-error-meta') return require('../src/services/operation-error-meta');
+        throw new Error(`unexpected worker dependency: ${name}`);
+      } };
+    const entry = new vm.Script(extractWorkerApiSource()).runInContext(vm.createContext(sandbox));
+    proc.send = message => { proc.sent.push(message); if (message.type === 'api_call') Promise.resolve().then(async () => { await entry.handleApiCall(wire(message)); proc.emitMessage(wire(responses.at(-1))); }); };
+    const provider = createDataProvider({ getAccounts: () => ({ accounts: [{ id: 'acct-1' }] }), callWorkerApi: manager.callWorkerApi });
+    provider.getStatus = () => ({ connection: { connected: true } }); provider.isAccountRunning = async () => true;
+    const routes = new Map();
+    require('../src/controllers/admin-solar-calendar-routes').registerAdminSolarCalendarRoutes({ app: { get: (_url, fn) => routes.set('get', fn), post: (_url, fn) => routes.set('post', fn) }, provider, activityReader: createActivityReadCache(),
+      getAccountIdFromRequest: () => 'acct-1', canAccessAccount: () => true, sendProviderError: (res, err) => res.status(502).json({ ok: false, error: err.message }) });
+    let status = 200; let body; const res = { status: value => { status = value; return res; }, json: value => { body = value; } };
+    await routes.get('post')({ body: { action: 'claim', input: { id: 401 } } }, res);
+    assert.equal(status, 400); assert.equal(body.code, 'FESTIVAL_INELIGIBLE'); assert.deepEqual(calls, ['GetSolarTermsV2']);
+  } finally { cleanup(); for (const [file, value] of old) { if (value) require.cache[file] = value; else delete require.cache[file]; } }
+});
+function extractWorkerApiSource(historical = false) {
+  const workerSrc = historical ? fs.readFileSync(path.join(__dirname, 'fixtures/RetiredMilkTeaView.vue'), 'utf8') : fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
   const start = workerSrc.indexOf('const FRIEND_PANEL_ENTRY_METHODS = new Set([');
   assert.ok(start >= 0, 'FRIEND_PANEL_ENTRY_METHODS exists in worker.js');
   const end = workerSrc.indexOf('// ==================== 每日礼包总览', start);
@@ -60,8 +105,42 @@ function buildManagerHarness() {
   });
   assert.equal(manager.startWorker({ id: 'acct-1', name: 'A', code: 'x', platform: 'qq' }), true);
   const cleanup = () => createScheduler('worker_manager').clearAll();
-  return { manager, proc, cleanup };
+  return { manager, proc, workers, cleanup };
 }
+
+test('legacy Worker relogin reads fresh local socket state without network calls or refresh while online/unknown', async () => {
+  const h = buildManagerHarness(); const responses = []; let refreshes = 0; let localReads = 0;
+  const sandbox = { isRunning: true, loginReady: true, socket: { readyState: 1 }, friendSyncPaused: false,
+    getWs: () => { localReads++; return sandbox.socket; }, sendToMaster: message => responses.push(message), log() {},
+    require: name => { throw new Error(`Unexpected dependency in local connection read: ${name}`); } };
+  const entry = new vm.Script(extractWorkerApiSource()).runInContext(vm.createContext(sandbox));
+  h.proc.send = message => { if (message.type === 'api_call') Promise.resolve().then(async () => {
+    await entry.handleApiCall(message); h.proc.emitMessage(responses.at(-1));
+  }); };
+  const provider = createDataProvider({ workers: h.workers, getAccounts: () => ({ accounts: [{ id: 'acct-1', platform: 'wx' }] }),
+    callWorkerApi: h.manager.callWorkerApi, tryAdoptAccountSession: h.manager.tryAdoptAccountSession,
+    refreshAccountCode: async () => { refreshes++; return true; } });
+  const routes = new Map();
+  require('../src/controllers/admin-account-runtime-routes').registerAdminAccountRuntimeRoutes({
+    app: { post: (url, fn) => routes.set(url, fn) }, provider, resolveAccountReference: id => id, canAccessAccount: () => true });
+  const invoke = async () => {
+    const response = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };
+    await routes.get('/api/accounts/:id/relogin')({ params: { id: 'acct-1' } }, response); return response;
+  };
+  try {
+    const online = await invoke(); assert.equal(online.body.mode, 'existing_connection'); assert.equal(refreshes, 0);
+    for (const [socket, running, ready] of [[{ readyState: 1 }, true, false], [{ readyState: 0 }, true, false],
+      [{ readyState: 2 }, true, false], [null, true, false]]) {
+      sandbox.socket = socket; sandbox.isRunning = running; sandbox.loginReady = ready;
+      const pending = await invoke(); assert.equal(pending.statusCode, 409); assert.equal(pending.body.needScan, false); assert.equal(refreshes, 0);
+    }
+    for (const [socket, running, ready] of [[{ readyState: 3 }, true, false], [null, false, false]]) {
+      sandbox.socket = socket; sandbox.isRunning = running; sandbox.loginReady = ready;
+      const before = refreshes; assert.equal((await invoke()).body.ok, true); assert.equal(refreshes, before + 1);
+    }
+    assert.equal(localReads, 7);
+  } finally { h.cleanup(); }
+});
 
 test('元数据两种传输形态保留；畸形/超长/非标量不当业务拒绝；额外属性不透传', { timeout: 5000 }, async () => {
   const { manager, proc, cleanup } = buildManagerHarness();
@@ -218,8 +297,11 @@ test('旧式仅含 error 字符串的响应仍正常拒绝为普通 Error', { ti
 
 
 // 服务→真实Worker入口→真实消息序列化→管理器→provider→真实路由。
+let milkWireCase = 0;
 for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structuredClone(value)]) {
   test('奶茶固定业务码跨完整消息链保持；普通读取错误无码；成功与结果未知失效缓存', async () => {
+    const previousAccount = process.env.FARM_ACCOUNT_ID;
+    process.env.FARM_ACCOUNT_ID = `synthetic-milk-wire-${++milkWireCase}`;
     await loadProto();
     const ws = { readyState: 1 }; const calls = []; let mode = 'ok'; let serverVersion = 0;
     const files = ['../src/utils/network','../src/services/activity','../src/services/milk-tea-activity'].map(require.resolve);
@@ -242,17 +324,22 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     let ready = true;
     const responses = [];
     const sandbox = { isRunning: true, loginReady: true, friendSyncPaused: false, getWs: () => ws, isConnected: () => ready, sendToMaster: message => responses.push(message), log: () => {}, require: request => {
-      if (request === '../services/milk-tea-activity') return service;
+      if (request === '../services/milk-tea-activity') return withFixedMilkTeaClock(service);
       if (request === '../services/warehouse') return { getBag: async () => ({ items: [{ id: 1042, count: 10 }] }), getBagItems: bag => bag.items };
+      if (request === '../services/operation-error-meta') return require('../src/services/operation-error-meta');
       throw new Error(`unexpected worker dependency: ${request}`);
     } };
-    const entry = new vm.Script(extractWorkerApiSource()).runInContext(vm.createContext(sandbox));
+    const entry = new vm.Script(extractWorkerApiSource(true)).runInContext(vm.createContext(sandbox));
     proc.send = msg => { proc.sent.push(msg); if(msg.type === 'api_call') Promise.resolve().then(async()=>{ await entry.handleApiCall(wire(msg)); proc.emitMessage(wire(responses.at(-1))); }); };
     const provider = createDataProvider({ getAccounts:()=>({accounts:[{id:'acct-1'}]}), callWorkerApi:manager.callWorkerApi });
+    // Explicit retired provider forwarding, absent from current production.
+    Object.assign(provider, { getMilkTeaActivity: ref => manager.callWorkerApi(ref, 'getMilkTeaActivity'),
+      queryMilkTeaActivity: (ref, kind, params) => manager.callWorkerApi(ref, 'queryMilkTeaActivity', kind, params),
+      operateMilkTea: (ref, action, input) => manager.callWorkerApi(ref, 'operateMilkTea', action, input) });
     provider.getStatus = () => ({ connection: { connected: true } }); provider.isAccountRunning = async()=>true;
     const routes = new Map(); const reader = createActivityReadCache();
     registerAdminMilkTeaActivityRoutes({ app: { get:(url,fn)=>routes.set(url,fn), post:(url,fn)=>routes.set(url,fn) }, provider, activityReader:reader, getAccountIdFromRequest:()=> 'acct-1', canAccessAccount:()=>true, sendProviderError:(res,err)=>res.status(502).json({ok:false,error:err.message}) });
-    async function invoke(url, body) { let status=200, data; const res={status:value=>{status=value;return res;},json:value=>{data=value;}}; await routes.get(url)({body},res); return {status,data}; }
+    async function invoke(url, body) { let status=200; let data; const res={status:value=>{status=value;return res;},json:value=>{data=value;}}; await routes.get(url)({body},res); return {status,data}; }
     const operate = input => invoke('/api/activity/milk-tea/operate',{action:'boost',input});
     try {
       assert.equal(provider.operatePetDiary,undefined); assert.equal(provider.getBearActivity,undefined); assert.equal(provider.operateSeasonWish,undefined);
@@ -269,6 +356,9 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
       mode='ok';assert.equal((await invoke('/api/activity/milk-tea')).data.upstreamCached,false);
       calls.length=0;await assert.rejects(provider.queryMilkTeaActivity('acct-1','rank',{page:0}),err=>err.code==='SEASON_WISH_MILK_TEA_INVALID_INPUT');
       assert.deepEqual(calls,['List','GetGroup']);
-    } finally { cleanup(); for(const [file,entry] of previous) { if(entry)require.cache[file]=entry;else delete require.cache[file]; } }
+    } finally {
+      cleanup(); for(const [file,entry] of previous) { if(entry)require.cache[file]=entry;else delete require.cache[file]; }
+      if (previousAccount === undefined) delete process.env.FARM_ACCOUNT_ID; else process.env.FARM_ACCOUNT_ID = previousAccount;
+    }
   });
 }

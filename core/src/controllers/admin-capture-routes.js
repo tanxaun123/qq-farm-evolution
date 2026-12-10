@@ -432,12 +432,12 @@ function scheduleCapturedAccountStart({
   delayMs = CAPTURE_ACCOUNT_START_DELAY_MS,
   schedule = setTimeout,
 }) {
-  const timer = schedule(() => {
+  const timer = schedule(async () => {
     try {
       if (isUpdate) {
-        if (wasRunning) provider.restartAccount(account.id);
+        if (wasRunning) await provider.restartAccount(account.id);
       } else {
-        provider.startAccount(account.id);
+        await provider.startAccount(account.id);
       }
     } catch (error) {
       const startError = error.message || "账号启动失败";
@@ -482,7 +482,6 @@ function registerAdminCaptureRoutes({
   app,
   store,
   provider,
-  userStore,
   logger,
   requireAdminRole,
   requireDangerConfirmation,
@@ -730,17 +729,6 @@ function registerAdminCaptureRoutes({
         scheduleRemoteStop(store, flow, 0, logger);
         return;
       }
-      if (!isUpdate && !isAdminUser(currentUser)) {
-        const accountCount = store.getAccountsByUser(currentUser.username).accounts.length;
-        const accountLimit = currentUser.accountLimit || userStore.DEFAULT_ACCOUNT_LIMIT || 2;
-        if (accountCount >= accountLimit) {
-          return res.status(403).json({
-            ok: false,
-            error: `账号数量已达上限（${accountLimit}个），请购买额度卡密增加额度`,
-          });
-        }
-      }
-
       const name = String(req.body?.name || "").trim();
       const existing = isUpdate
         ? allAccounts.find(
@@ -763,7 +751,13 @@ function registerAdminCaptureRoutes({
         ...(flow.accountGid ? { gid: flow.accountGid } : {}),
         ...(flow.openId ? { openId: flow.openId } : {}),
       };
-      const accounts = store.addOrUpdateAccount(accountPayload);
+      const sameCapturedIdentity = existing && (
+        (flow.accountGid && String(existing.gid) === String(flow.accountGid))
+        || (flow.openId && existing.openId === flow.openId)
+      );
+      const accounts = store.addOrUpdateAccount(accountPayload, {
+        invalidateHarvestLinkOnCodeChange: isUpdate && !sameCapturedIdentity,
+      });
       const created = isUpdate
         ? accounts.accounts.find((account) => String(account.id) === flow.accountId)
         : accounts.accounts.at(-1);

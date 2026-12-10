@@ -1,41 +1,43 @@
 <script setup lang="ts">
 import { useIntervalFn } from '@vueuse/core'
 import { storeToRefs } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import PurchaseQuantityModal from '@/components/shop/PurchaseQuantityModal.vue'
 import { useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
-import { formatCurrencyAmountByLabel, formatGoldAmount, formatGoldBeanAmount } from '@/utils/number-format'
+import { allocateSale, exactDecimal, exactText, newOperationId } from '@/utils/commerce-quantity'
 
 const accountStore = useAccountStore()
 const bagStore = useBagStore()
 const statusStore = useStatusStore()
 const toastStore = useToastStore()
-
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
 const { items, loading: bagLoading, originalItems } = storeToRefs(bagStore)
 const { status, loading: statusLoading, error: statusError, realtimeConnected, currentStatusReady } = storeToRefs(statusStore)
-
 const imageErrors = ref<Record<string | number, boolean>>({})
 const bagLoaded = ref(false)
-
+const saleSelection = ref<any>(null)
+const saleBusy = ref(false)
+let generation = 0
+let mounted = true
 const CATEGORY_OPTIONS = [
   { label: '全部', value: 'all' },
-  { label: '果实', value: 'fruit' },
+  { label: '普通果实', value: 'fruit' },
+  { label: '黄金果实', value: 'goldenFruit' },
   { label: '种子', value: 'seed' },
   { label: '道具', value: 'tool' },
   { label: '其他', value: 'other' },
 ] as const
-
 type CategoryValue = typeof CATEGORY_OPTIONS[number]['value']
-
 const selectedCategory = ref<CategoryValue>('fruit')
-
 function getItemCategory(item: any): CategoryValue {
   const itemType = Number(item?.itemType || 0)
-  if (itemType === 17 || itemType === 6)
+  if (item?.goldenFruit === true)
+    return 'goldenFruit'
+  if (item?.category === 'fruit' || itemType === 6)
     return 'fruit'
   if (itemType === 5)
     return 'seed'
@@ -43,22 +45,19 @@ function getItemCategory(item: any): CategoryValue {
     return 'tool'
   return 'other'
 }
-
 const filteredItems = computed(() => {
   if (selectedCategory.value === 'all')
     return items.value
   return items.value.filter((item: any) => getItemCategory(item) === selectedCategory.value)
 })
-
 const categoryCounts = computed(() => {
-  const counts: Record<CategoryValue, number> = { all: items.value.length, fruit: 0, seed: 0, tool: 0, other: 0 }
+  const counts: Record<CategoryValue, number> = { all: items.value.length, fruit: 0, goldenFruit: 0, seed: 0, tool: 0, other: 0 }
   for (const item of items.value) {
     const cat = getItemCategory(item)
     counts[cat]++
   }
   return counts
 })
-
 const confirmModal = ref({
   show: false,
   title: '',
@@ -68,16 +67,42 @@ const confirmModal = ref({
   action: '' as 'sell' | 'use' | 'batchSell',
   item: null as any,
   selectedItems: [] as any[],
+  quotes: {} as Record<number, string>,
 })
-
+function invalidateConfirmations() {
+  generation++
+  saleSelection.value = null
+  confirmModal.value.show = false
+}
+onUnmounted(() => {
+  mounted = false
+  invalidateConfirmations()
+})
 const batchMode = ref(false)
 const selectedForBatch = ref<Set<number>>(new Set())
-const batchSellResult = ref<{ gold: number, goldBean: number } | null>(null)
-
-const selectedSellableCount = computed(() => {
-  return selectedForBatch.value.size
+const saleStacks = computed(() => {
+  const targets = new Map<string, number>()
+  const stacks = originalItems.value.flatMap((row) => {
+    const uid = exactDecimal(row.uidDec ?? row.uid ?? 0)
+    if (uid === null)
+      return []
+    const key = `${row.id}:${uid}`
+    targets.set(key, (targets.get(key) || 0) + 1)
+    const count = exactDecimal(row.countDec ?? row.count)
+    if (!count || count === '0' || row.locked === true || row.is_locked === true)
+      return []
+    return [{ id: Number(row.id), count, uid, key }]
+  })
+  return stacks.filter(row => targets.get(row.key) === 1)
 })
-
+const saleStock = computed(() => {
+  const counts = new Map<number, bigint>()
+  for (const row of saleStacks.value)
+    counts.set(row.id, (counts.get(row.id) || 0n) + BigInt(row.count))
+  return counts
+})
+const selectedSellable = computed(() => filteredItems.value.filter(item => selectedForBatch.value.has(Number(item.id)) && canSell(item)))
+const selectedSellableCount = computed(() => selectedSellable.value.length)
 function getPriceClass(item: any) {
   const priceId = Number(item?.priceId || 0)
   if (priceId === 1005)
@@ -86,20 +111,12 @@ function getPriceClass(item: any) {
     return 'text-sky-400 dark:text-sky-300'
   return 'text-gray-400'
 }
-
 function canSell(item: any) {
-  const itemType = Number(item?.itemType || 0)
-  return Boolean(item?.sellable) || itemType === 17 || itemType === 6
+  return Boolean(item?.sellable) && Boolean(item?.saleQuoteFingerprint) && saleStock.value.has(Number(item.id))
 }
-
-function canBatchSell(item: any) {
-  return canSell(item) && Number(item.count || 0) > 0
-}
-
 function canUse(item: any) {
-  return Boolean(item?.usable) || Number(item?.itemType || 0) === 11
+  return !item?.catalogOnly && (Boolean(item?.usable) || Number(item?.itemType || 0) === 11)
 }
-
 function handleSellClick(item: any) {
   if (batchMode.value) {
     const isSelected = selectedForBatch.value.has(Number(item.id))
@@ -111,194 +128,133 @@ function handleSellClick(item: any) {
     }
     return
   }
-  const totalPrice = (Number(item.count) || 0) * (Number(item.price) || 0)
-  const priceUnit = item.priceUnit || '金'
-  const messages = [
-    `确定要出售全部${item.name || `物品${item.id}`}吗?`,
-    `数量：${item.count || 0}`,
-  ]
-  if (totalPrice > 0) {
-    messages.push(`售出总金币：${formatCurrencyAmountByLabel(totalPrice, priceUnit)}${priceUnit}`)
+  if (!canSell(item) || saleBusy.value)
+    return
+  const stock = saleStock.value.get(Number(item.id))!.toString()
+  saleSelection.value = { item: { ...item }, account: String(currentAccountId.value), generation, stock, operationId: newOperationId() }
+}
+async function confirmSale(count: string) {
+  const saved = saleSelection.value
+  if (!saved || saleBusy.value || saved.generation !== generation || saved.account !== String(currentAccountId.value))
+    return
+  const quantity = exactDecimal(count)
+  if (!quantity || quantity === '0' || BigInt(quantity) > BigInt(saved.stock))
+    return
+  saleBusy.value = true
+  try {
+    const payload = allocateSale(saleStacks.value, Number(saved.item.id), quantity)
+    const result = await bagStore.sellItems(saved.account, payload, { operationId: saved.operationId, quotes: { [saved.item.id]: saved.item.saleQuoteFingerprint }, explicitBatch: payload.length > 1 })
+    if (!mounted || saved.generation !== generation || saved.account !== String(currentAccountId.value))
+      return
+    saleSelection.value = null
+    if (result?.ok === true) {
+      toastStore.success(`已确认出售 ${saved.item.name} × ${count}`)
+      await loadBag()
+    }
+    else {
+      toastStore.error(result?.error || '出售未确认，请刷新核对，不会自动重试')
+    }
   }
-  confirmModal.value = {
-    show: true,
-    title: '确认出售',
-    message: messages.join('\n'),
-    type: 'danger',
-    loading: false,
-    action: 'sell',
-    item,
-    selectedItems: [],
+  catch (error: any) {
+    if (mounted && saved.generation === generation) {
+      saleSelection.value = null
+      toastStore.error(error.message || '出售未确认')
+    }
+  }
+  finally {
+    saleBusy.value = false
   }
 }
-
 function handleUseClick(item: any) {
   confirmModal.value = {
     show: true,
     title: '确认使用',
-    message: `确定要使用全部 ${item.name || `物品${item.id}`} 吗?\n数量：${item.count || 0}`,
+    message: `确定要使用全部 ${item.name || `物品${item.id}`} 吗?\n数量：${exactText(item.countDec ?? item.count ?? 0)}`,
     type: 'primary',
     loading: false,
     action: 'use',
     item,
     selectedItems: [],
+    quotes: {},
   }
 }
-
 async function handleConfirm() {
-  const { action, item, selectedItems } = confirmModal.value
-  if (!currentAccountId.value)
+  const modal = confirmModal.value
+  const account = String(currentAccountId.value)
+  const seq = generation
+  if (!account || modal.loading || !modal.show)
     return
-
-  confirmModal.value.loading = true
+  modal.loading = true
   try {
-    if (action === 'sell' && item) {
-      const sellItems = originalItems.value
-        .filter((it: any) => Number(it.id) === Number(item.id))
-        .map((it: any) => ({ id: it.id, count: it.count, uid: it.uid || 0 }))
-
-      if (sellItems.length === 0) {
-        toastStore.error('未找到可出售的物品')
-        return
-      }
-
-      const res = await bagStore.sellItems(currentAccountId.value, sellItems)
-      if (res.ok) {
-        toastStore.success(`已出售 ${item.name || `物品${item.id}`}`)
-        await loadBag()
-      }
-      else {
-        toastStore.error(`出售失败: ${res.error || '未知错误'}`)
-      }
+    let result
+    if (modal.action === 'batchSell') {
+      result = await bagStore.sellItems(account, modal.selectedItems, { quotes: modal.quotes, explicitBatch: true, operationId: newOperationId() })
     }
-    else if (action === 'batchSell' && selectedItems) {
-      const itemsToSell = originalItems.value
-        .filter((it: any) => selectedItems.some((si: any) => Number(si.id) === Number(it.id)))
-        .map((it: any) => ({ id: it.id, count: it.count, uid: it.uid || 0 }))
-
-      if (itemsToSell.length === 0) {
-        toastStore.error('未找到可出售的物品')
-        return
-      }
-
-      const res = await bagStore.sellItems(currentAccountId.value, itemsToSell)
-      if (res.ok) {
-        let totalGold = 0
-        let totalGoldBean = 0
-        for (const si of selectedItems) {
-          const fi = filteredItems.value.find((f: any) => Number(f.id) === Number(si.id))
-          if (fi) {
-            const price = Number(fi.price) || 0
-            const count = Number(fi.count) || 0
-            const priceId = Number(fi.priceId) || 0
-            if (priceId === 1005) {
-              totalGoldBean += price * count
-            }
-            else {
-              totalGold += price * count
-            }
-          }
-        }
-        batchSellResult.value = { gold: totalGold, goldBean: totalGoldBean }
-        toastStore.success(`已批量出售 ${selectedItems.length} 种物品，获得 ${formatGoldAmount(totalGold)} 金币, ${formatGoldBeanAmount(totalGoldBean)} 金豆豆`)
-        selectedForBatch.value.clear()
-        batchMode.value = false
-        await loadBag()
-      }
-      else {
-        toastStore.error(`批量出售失败: ${res.error || '未知错误'}`)
-      }
+    else if (modal.action === 'use' && modal.item) {
+      const source = originalItems.value.find(row => Number(row.id) === Number(modal.item.id))
+      const count = exactDecimal(modal.item.countDec ?? modal.item.count ?? 1)
+      const uid = exactDecimal(source?.uidDec ?? source?.uid ?? 0)
+      if (!count || !uid)
+        throw new Error('物品数量或 UID 无法精确识别，请刷新背包')
+      result = await bagStore.useItem(account, Number(modal.item.id), count, uid)
     }
-    else if (action === 'use' && item) {
-      const sourceItem = originalItems.value.find((it: any) => Number(it.id) === Number(item.id))
-      const res = await bagStore.useItem(
-        currentAccountId.value,
-        Number(item.id),
-        Number(item.count || 1),
-        Number(sourceItem?.uid || 0),
-      )
-      if (res.ok) {
-        toastStore.success(`已使用 ${item.name || `物品${item.id}`}`)
-        await loadBag()
-      }
-      else {
-        toastStore.error(`使用失败: ${res.error || '未知错误'}`)
-      }
+    else {
+      return
+    }
+    if (!mounted || seq !== generation || account !== String(currentAccountId.value) || confirmModal.value !== modal)
+      return
+    if (result?.ok === true) {
+      toastStore.success(modal.action === 'use' ? '物品使用已确认' : '所选物品出售已确认')
+      selectedForBatch.value.clear()
+      batchMode.value = false
+      await loadBag()
+    }
+    else {
+      toastStore.error(result?.error || '操作未确认，请刷新核对')
     }
   }
-  catch (e: any) {
-    toastStore.error(`操作失败: ${e.message || '未知错误'}`)
+  catch (error: any) {
+    if (mounted && seq === generation)
+      toastStore.error(error.message || '操作未确认')
   }
   finally {
-    confirmModal.value.loading = false
-    confirmModal.value.show = false
+    modal.loading = false
+    modal.show = false
   }
 }
-
 function handleCancel() {
   confirmModal.value.show = false
 }
-
 function toggleBatchMode() {
+  invalidateConfirmations()
   batchMode.value = !batchMode.value
-  if (!batchMode.value) {
+  if (!batchMode.value)
     selectedForBatch.value.clear()
-    batchSellResult.value = null
-  }
 }
-
 function selectAllSellable() {
   selectedForBatch.value.clear()
   for (const item of filteredItems.value) {
-    if (canBatchSell(item)) {
+    if (canSell(item)) {
       selectedForBatch.value.add(Number(item.id))
     }
   }
 }
-
 function handleBatchSellClick() {
-  const sellableItems = filteredItems.value.filter((item: any) => canBatchSell(item))
-  if (sellableItems.length === 0) {
-    toastStore.warning('没有可批量出售的物品')
-    return
-  }
-  const selectedList = Array.from(selectedForBatch.value)
-  if (selectedList.length === 0) {
+  const byId = new Map(selectedSellable.value.map(item => [Number(item.id), item]))
+  if (byId.size === 0) {
     toastStore.warning('请先选择要出售的物品')
     return
   }
-
-  const itemsToSell = originalItems.value
-    .filter((it: any) => selectedList.includes(Number(it.id)))
-    .map((it: any) => ({ id: it.id, count: it.count, uid: it.uid || 0 }))
-
-  let totalGold = 0
-  let totalGoldBean = 0
-  for (const it of itemsToSell) {
-    const item = filteredItems.value.find((f: any) => Number(f.id) === Number(it.id))
-    if (item) {
-      const price = Number(item.price) || 0
-      const count = Number(item.count) || 0
-      const priceId = Number(item.priceId) || 0
-      if (priceId === 1005) {
-        totalGoldBean += price * count
-      }
-      else {
-        totalGold += price * count
-      }
-    }
+  const itemsToSell = saleStacks.value.filter(row => byId.has(row.id))
+    .map(({ id, count, uid }) => ({ id, count, uid }))
+  const totals = new Map<string, bigint>()
+  for (const row of itemsToSell) {
+    const item = byId.get(row.id)
+    const amount = BigInt(exactDecimal(item?.priceDec ?? item?.price) || '0') * BigInt(row.count)
+    const currency = String(item?.priceUnit || '金币')
+    totals.set(currency, (totals.get(currency) || 0n) + amount)
   }
-
-  const messages = [
-    `确定要批量出售选中的 ${selectedList.length} 种物品吗?`,
-  ]
-  if (totalGold > 0) {
-    messages.push(`金币：${formatGoldAmount(totalGold)}`)
-  }
-  if (totalGoldBean > 0) {
-    messages.push(`金豆豆：${formatGoldBeanAmount(totalGoldBean)}`)
-  }
-
+  const messages = [`确定出售所选 ${byId.size} 种物品？`, ...Array.from(totals, ([currency, value]) => `预计收入：${value.toLocaleString('zh-CN')} ${currency}`)]
   confirmModal.value = {
     show: true,
     title: '批量出售',
@@ -308,48 +264,53 @@ function handleBatchSellClick() {
     action: 'batchSell',
     item: null,
     selectedItems: itemsToSell,
+    quotes: Object.fromEntries(Array.from(byId, ([id, item]) => [id, item.saleQuoteFingerprint])),
   }
 }
-
 async function loadBag() {
   if (!currentAccountId.value)
     return
-
+  const account = String(currentAccountId.value)
+  const seq = generation
   const acc = currentAccount.value
   if (!acc)
     return
-
   try {
     if (!realtimeConnected.value)
-      await statusStore.fetchStatus(currentAccountId.value)
-
-    if (acc.running)
-      await bagStore.fetchBag(currentAccountId.value)
+      await statusStore.fetchStatus(account)
+    if (mounted && seq === generation && account === String(currentAccountId.value) && acc.running)
+      await bagStore.fetchBag(account)
   }
   finally {
-    bagLoaded.value = true
+    if (mounted && seq === generation && account === String(currentAccountId.value))
+      bagLoaded.value = true
   }
-
   imageErrors.value = {}
 }
-
-const showInitialLoading = computed(() =>
-  !bagLoaded.value && (bagLoading.value || statusLoading.value),
-)
-
+const showInitialLoading = computed(() => !bagLoaded.value && (bagLoading.value || statusLoading.value))
 watch(currentAccountId, (newId, oldId) => {
+  invalidateConfirmations()
+  selectedForBatch.value.clear()
+  batchMode.value = false
   if (oldId !== undefined && newId !== oldId) {
     bagLoaded.value = false
     bagStore.clearBag()
     statusStore.clearAccountScopedData()
   }
   loadBag()
-}, { immediate: true })
-
+}, { immediate: true, flush: 'sync' })
+watch(selectedCategory, () => {
+  invalidateConfirmations()
+  selectedForBatch.value.clear()
+  batchMode.value = false
+}, { flush: 'sync' })
 watch(() => currentAccount.value?.running, () => {
   loadBag()
 })
-
+watch(() => items.value.map(item => item.saleQuoteFingerprint).join('|'), () => {
+  if (!saleBusy.value && !confirmModal.value.loading)
+    invalidateConfirmations()
+}, { flush: 'sync' })
 useIntervalFn(loadBag, 60000)
 </script>
 
@@ -415,7 +376,7 @@ useIntervalFn(loadBag, 60000)
 
         <div class="flex-1" />
 
-        <template v-if="selectedCategory === 'fruit' || selectedCategory === 'all'">
+        <template v-if="selectedCategory === 'fruit' || selectedCategory === 'goldenFruit' || selectedCategory === 'all'">
           <button
             class="rounded-lg px-3 py-1.5 text-sm font-medium transition"
             :class="batchMode
@@ -447,16 +408,19 @@ useIntervalFn(loadBag, 60000)
         </template>
       </div>
 
-      <div class="grid grid-cols-2 gap-4 lg:grid-cols-5 md:grid-cols-4 sm:grid-cols-3 xl:grid-cols-6">
+      <div v-if="filteredItems.length === 0" class="rounded-lg bg-white p-8 text-center text-gray-500 shadow dark:bg-gray-800">
+        此类别暂无物品
+      </div>
+      <div v-else class="grid grid-cols-2 gap-4 lg:grid-cols-5 md:grid-cols-4 sm:grid-cols-3 xl:grid-cols-6">
         <div
           v-for="item in filteredItems"
           :key="item.id"
           class="group relative flex flex-col items-center border rounded-lg bg-white p-3 transition dark:border-gray-700 dark:bg-gray-800 hover:shadow-md"
           :class="{
             'ring-2 ring-orange-500 dark:ring-orange-400': batchMode && selectedForBatch.has(Number(item.id)),
-            'opacity-50': batchMode && canBatchSell(item) && !selectedForBatch.has(Number(item.id)),
+            'opacity-50': batchMode && canSell(item) && !selectedForBatch.has(Number(item.id)),
           }"
-          @click="batchMode && canBatchSell(item) && handleSellClick(item)"
+          @click="batchMode && canSell(item) && handleSellClick(item)"
         >
           <div class="absolute left-2 top-2 text-xs text-gray-400 font-mono">
             #{{ item.id }}
@@ -467,7 +431,8 @@ useIntervalFn(loadBag, 60000)
               <button
                 v-if="canSell(item)"
                 class="rounded bg-red-500 px-1.5 py-0.5 text-[10px] text-white opacity-70 transition dark:bg-red-600 hover:opacity-100"
-                title="出售全部"
+                title="选择出售数量"
+                :aria-label="`出售 ${item.name}`"
                 @click.stop="handleSellClick(item)"
               >
                 售
@@ -482,7 +447,7 @@ useIntervalFn(loadBag, 60000)
               </button>
             </template>
             <div
-              v-else-if="canBatchSell(item)"
+              v-else-if="canSell(item)"
               class="h-5 w-5 flex items-center justify-center border-2 rounded transition"
               :class="selectedForBatch.has(Number(item.id))
                 ? 'border-orange-500 bg-orange-500 text-white'
@@ -530,12 +495,16 @@ useIntervalFn(loadBag, 60000)
           </div>
 
           <div class="mt-auto font-medium" :class="item.hoursText ? 'text-blue-500' : 'text-gray-600 dark:text-gray-300'">
-            {{ item.hoursText || `x${item.count || 0}` }}
+            {{ item.hoursText || `x${exactText(item.countDec ?? item.count)}` }}
           </div>
         </div>
       </div>
     </div>
 
+    <p v-if="bagStore.error" role="alert" class="text-sm text-red-600 dark:text-red-300">
+      {{ bagStore.error }}
+    </p>
+    <PurchaseQuantityModal :show="!!saleSelection" mode="sell" title="确认出售" :item-name="saleSelection?.item.name || ''" :unit-price="saleSelection?.item.priceDec ?? null" :currency-label="saleSelection?.item.priceUnit || '金币'" :max-quantity="saleSelection?.stock || '0'" :loading="saleBusy" @confirm="confirmSale" @close="!saleBusy && (saleSelection = null)" @cancel="!saleBusy && (saleSelection = null)" />
     <ConfirmModal
       :show="confirmModal.show"
       :title="confirmModal.title"

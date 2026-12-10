@@ -64,17 +64,45 @@ test('store persists and clamps the kickoutRelogin setting', () => {
         { kickoutRelogin: { delayMinutes: 99999, validUntil: ' 2026-08-23T18:00 ' } },
         { accountId: account.id }
     );
-    assert.deepEqual(saved.kickoutRelogin, { delayMinutes: 4320, validUntil: '2026-08-23T18:00' });
-    assert.deepEqual(store.getKickoutRelogin(account.id), { delayMinutes: 4320, validUntil: '2026-08-23T18:00' });
+    assert.deepEqual(saved.kickoutRelogin, { delayMinutes: 4320, validUntil: '2026-08-23T18:00', maxAttempts: 0 });
+    assert.deepEqual(store.getKickoutRelogin(account.id), { delayMinutes: 4320, validUntil: '2026-08-23T18:00', maxAttempts: 0 });
 
     store.applyConfigSnapshot({ kickoutRelogin: { delayMinutes: 0 } }, { accountId: account.id });
-    assert.deepEqual(store.getKickoutRelogin(account.id), { delayMinutes: 0, validUntil: '2026-08-23T18:00' });
+    assert.deepEqual(store.getKickoutRelogin(account.id), { delayMinutes: 0, validUntil: '2026-08-23T18:00', maxAttempts: 0 });
+
+    const raised = store.applyConfigSnapshot({ kickoutRelogin: { maxAttempts: 99 } }, { accountId: account.id });
+    assert.equal(raised.kickoutRelogin.maxAttempts, 50);
+    store.applyConfigSnapshot({ kickoutRelogin: { maxAttempts: -3 } }, { accountId: account.id });
+    assert.equal(store.getKickoutRelogin(account.id).maxAttempts, 0);
+});
+
+test('a custom daily takeover cap replaces the default five attempts', () => {
+    const account = store.addOrUpdateAccount({
+        username: 'cap_user', name: 'Cap farm', loginBuffer: 'login-buffer',
+    }).accounts.at(-1);
+    const svc = createService();
+    assert.equal(svc.kickoutAttemptLimit(account.id), 5);
+    store.applyConfigSnapshot({ kickoutRelogin: { maxAttempts: 8 } }, { accountId: account.id });
+    assert.equal(svc.kickoutAttemptLimit(account.id), 8);
+    store.applyConfigSnapshot({ kickoutRelogin: { maxAttempts: 0 } }, { accountId: account.id });
+    assert.equal(svc.kickoutAttemptLimit(account.id), 5);
+    // 配置读取失败时回到默认上限，不能让异常吞掉接管能力。
+    const broken = createAutoCodeRefreshService({
+        store: { getKickoutRelogin: () => { throw new Error('store offline'); } },
+        getAccounts: () => ({ accounts: [] }),
+        addOrUpdateAccount: () => {},
+        resolveWorkerControls: () => ({}),
+        log: () => {},
+        addAccountLog: () => {},
+    });
+    assert.equal(broken.kickoutAttemptLimit(account.id), 5);
 });
 
 test('被踢等待接管期间继续滚动长凭据但不提前申请 Code 或启动 Worker', async () => {
     const account = {
         id: 'offline-credential-test',
         name: 'Offline credential fixture',
+        platform: 'wx',
         wxid: 'wx-fixture',
         loginBuffer: 'login-buffer-fixture',
         refreshtoken: 'refresh-token-fixture',
@@ -124,6 +152,7 @@ test('保活临时失败使用受控短重试，不等下一个常规到期窗�
     const account = {
         id: 'credential-retry-test',
         name: 'Credential retry fixture',
+        platform: 'wx',
         wxid: 'wx-retry-fixture',
         loginBuffer: 'login-buffer-fixture',
         refreshtoken: 'refresh-token-fixture',
@@ -131,6 +160,9 @@ test('保活临时失败使用受控短重试，不等下一个常规到期窗�
     };
     const reasons = [];
     let calls = 0;
+    let secondAttempt;
+    const retried = new Promise(resolve => { secondAttempt = resolve; });
+    let deadline;
     const svc = createAutoCodeRefreshService({
         store: { isAccountAutoLogin: () => true },
         getAccounts: () => ({ accounts: [account] }),
@@ -138,6 +170,7 @@ test('保活临时失败使用受控短重试，不等下一个常规到期窗�
         resolveWorkerControls: () => ({}),
         keepWxCredentialAlive: async () => {
             calls += 1;
+            if (calls >= 2) secondAttempt();
             return calls === 1
                 ? { Success: false, Message: 'temporary fixture', definitive: false }
                 : { Success: true };
@@ -152,14 +185,15 @@ test('保活临时失败使用受控短重试，不等下一个常规到期窗�
 
     try {
         svc.scheduleAccount(account.id);
-        // 全量并行跑测时事件循环可能被挤压，30ms 真实定时器窗口会饿死（2026-09-27
-        // 维护会话两次复现，--test-concurrency=1 全绿）。放宽到 200ms 只防假失败，
-        // 断言本身（先 normal 后 retry，不等到期窗口）不变。
-        await new Promise(resolve => setTimeout(resolve, 200));
+        // Wait for the actual retry, rather than assuming two timer turns fit a wall-clock sleep.
+        await Promise.race([retried, new Promise((_, reject) => {
+            deadline = setTimeout(() => reject(new Error('expected controlled credential retry')), 2000);
+        })]);
         assert.ok(calls >= 2);
         assert.equal(reasons[0], 'normal');
         assert.equal(reasons[1], 'retry');
     } finally {
+        clearTimeout(deadline);
         svc.stopAccount(account.id);
     }
 });
@@ -168,6 +202,7 @@ test('明确授权失效且 refresh token 已滚动时不重复排程接管', as
     const account = {
         id: 'definitive-kickout-test',
         name: 'Definitive credential fixture',
+        platform: 'wx',
         wxid: 'wx-definitive-test',
         loginBuffer: 'login-buffer-fixture',
         refreshtoken: 'r-old-fixture',

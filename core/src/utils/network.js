@@ -1,5 +1,7 @@
+const { LOGIN_INIT_FAILED } = require('../runtime/connection-errors');
 const { Buffer } = require('node:buffer');
 const EventEmitter = require('node:events');
+const { performance } = require('node:perf_hooks');
 /**
  * WebSocket 网络层 - 连接/消息编解码/登录/心跳
  */
@@ -18,7 +20,13 @@ const { createGatewayToken } = require('./gateway-token');
 const { TsdkRuntime } = require('./tsdk-runtime');
 const requestGovernor = require('../services/request-governor');
 
-const CLIENT_VERSION_RE = /^\d+(?:\.\d+){2,4}_\d{8}$/;
+const { CLIENT_VERSION_RE } = require('../runtime/client-runtime-version');
+const PASSIVE_NOTIFICATIONS = new Set([
+    'gamepb.achievepb.AchieveRedDotNotify',
+    'gamepb.illustratedpb.IllustratedRewardRedDotNotifyV2',
+    'gamepb.itempb.ItemUseDailyNotify',
+    'gamepb.avatarframepb.AvatarFrameRedDotNotify',
+]);
 
 function extractServerClientVersion(versionInfo) {
     const source = versionInfo && typeof versionInfo === 'object' ? versionInfo : {};
@@ -60,12 +68,23 @@ function getStoreModule() {
 
 // ============ 事件发射器 (用于推送通知) ============
 const networkEvents = new EventEmitter();
+let sessionTransportHooks = null;
+function setSessionTransportHooks(hooks) { sessionTransportHooks = hooks; }
+function sessionAuthorityError(serviceName, methodName) {
+    if (!sessionTransportHooks?.assertSend) return null;
+    try { sessionTransportHooks.assertSend(serviceName, methodName); return null; }
+    catch (error) { error.isSessionAuthorityRejection = true; return error; }
+}
 
 // ============ 内部状态 ============
 let ws = null;
 let clientSeq = 1;
 let serverSeq = 0;
 const pendingCallbacks = new Map();
+const activeRequests = new Map();
+let nextRequestId = 0;
+let requestGeneration = 0;
+let requestsStopping = false;
 // 风控探针观察：未知推送只记首次类型，不解析、不响应、不重试；上限避免恶意类型刷日志/内存。
 const unknownNotifyTypes = new Set();
 const MAX_UNKNOWN_NOTIFY_TYPES = 32;
@@ -144,8 +163,18 @@ function stopSecurityRuntime(reason = '停止') {
 }
 
 function rejectAllPendingRequests(reason = '请求被中断') {
-    const entries = Array.from(pendingCallbacks.entries());
+    const stopping = requestsStopping;
+    requestsStopping = true;
+    requestGeneration += 1;
+    const requests = Array.from(activeRequests.values());
+    // Capture legacy callbacks too; preparing requests have not entered the
+    // response map yet and must be cancelled before scheduler.clearAll().
+    const ownedCallbacks = new Set(requests.map(request => request.receive));
+    const entries = Array.from(pendingCallbacks.entries()).filter(([, callback]) => !ownedCallbacks.has(callback));
     pendingCallbacks.clear();
+    for (const request of requests) {
+        try { request.finish(new Error(reason)); } catch { /* Cancel every request. */ }
+    }
     for (const [, callback] of entries) {
         try {
             callback(new Error(reason));
@@ -153,7 +182,8 @@ function rejectAllPendingRequests(reason = '请求被中断') {
             // ignore callback failure
         }
     }
-    return entries.length;
+    requestsStopping = stopping;
+    return requests.length + entries.length;
 }
 
 // ============ 用户状态 (登录后设置) ============
@@ -194,6 +224,10 @@ function logLoginSummary(loginTimeMs) {
 
 // 登录后从背包获取钻石、金豆豆数量
 async function fetchGoldBeanFromBag() {
+    if (sessionTransportHooks?.onInitialBag) {
+        try { sessionTransportHooks.onInitialBag(); } catch { /* Business failure cannot break the physical login callback. */ }
+        return;
+    }
     try {
         const warehouse = getWarehouseModule();
         const bagReply = await warehouse.getBag();
@@ -219,11 +253,15 @@ function hasOwn(obj, key) {
 
 // ============ 消息编解码 ============
 // async function encodeMsg(serviceName, methodName, bodyBytes) {
-async function encodeMsg(serviceName, methodName, bodyBytes, clientSeqValue) {
+async function prepareMsgBody(bodyBytes) {
     let finalBody = bodyBytes || Buffer.alloc(0);
     if (finalBody.length > 0) {
         finalBody = await cryptoWasm.encryptBuffer(finalBody);
     }
+    return finalBody;
+}
+
+function encodeMsg(serviceName, methodName, finalBody, clientSeqValue) {
     const gatewayToken = initialGamePackInfo || createGatewayToken();
     initialGamePackInfo = '';
     const msg = types.GateMessage.create({
@@ -245,127 +283,197 @@ async function encodeMsg(serviceName, methodName, bodyBytes, clientSeqValue) {
 function businessPauseError(serviceName, methodName) {
     // Exact connection-maintenance methods only; no method-name-only exemption.
     if (serviceName === 'gamepb.userpb.UserService'
-        && (methodName === 'Heartbeat' || methodName === 'Login')) return null;
-    const remain = getStoreModule().getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '');
+        && (methodName === 'Heartbeat' || methodName === 'Login' || methodName === 'PlayerLogin')) return null;
+    if (serviceName === 'gamepb.globalscenepb.GlobalSceneService'
+        && methodName === 'PlayerSceneLogin') return null;
+    const remain = getStoreModule().getWirePauseRemainMs(process.env.FARM_ACCOUNT_ID || '');
     if (!(remain > 0)) return null;
-    const error = new Error('当前处于静默或重点防护，业务请求已暂停，请到点后重试');
+    const error = new Error('当前处于重点防护，业务请求已暂停，请到点后重试');
     error.code = 'LOCAL_BUSINESS_PAUSED';
     error.pauseRemainMs = remain;
     return error;
 }
 
-async function sendMsg(serviceName, methodName, bodyBytes, callback) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-        log('系统', '[WS] 连接未打开');
-        return false;
-    }
-    const pausedBeforeEncoding = businessPauseError(serviceName, methodName);
-    if (pausedBeforeEncoding) {
-        if (callback) callback(pausedBeforeEncoding);
-        return false;
-    }
-    const seq = clientSeq;
-    clientSeq += 1;
-    const encoded = await encodeMsg(serviceName, methodName, bodyBytes, seq);
-    // Encoding awaits encryption; a pause may begin while this request is queued.
-    const pausedBeforeSend = businessPauseError(serviceName, methodName);
-    if (pausedBeforeSend) {
-        if (callback) callback(pausedBeforeSend);
-        return false;
-    }
-    if (callback) pendingCallbacks.set(seq, callback);
-    // ws.send(encoded);
+function createSendContext(methodName, callback, timeout = undefined) {
+    // Internal identity may be allocated before reentrant guards; protocol
+    // sequence numbers belong only to requests that actually reach the socket.
+    const id = ++nextRequestId;
+    const socket = ws;
+    const generation = requestGeneration;
+    const value = Number(timeout);
+    const duration = Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+    const deadline = timeout === undefined ? Infinity : performance.now() + duration;
+    const timeoutKey = `request_timeout_${id}`;
+    let settled = false;
+    const current = () => socket === ws && generation === requestGeneration
+        && !requestsStopping && !networkStopped && socket?.readyState === WebSocket.OPEN;
+    const timeoutError = () => Object.assign(new Error(`请求超时: ${methodName} (seq=${request.seq ?? '未发送'}, pending=${pendingCallbacks.size})`), { code: 'LOCAL_REQUEST_TIMEOUT' });
+    const connectionError = () => Object.assign(new Error(`连接已关闭或变更: ${methodName}`), { code: 'LOCAL_CONNECTION_CHANGED' });
+    const request = { id, seq: null, socket, current, sent: false, expectsReply: typeof callback === 'function',
+        finish(error, body, meta) {
+            if (settled) return false;
+            // A response can be delivered before an overdue timer callback.
+            if (!error && !current()) error = connectionError();
+            if (!error && performance.now() >= deadline) error = timeoutError();
+            settled = true;
+            activeRequests.delete(id);
+            if (request.seq !== null && pendingCallbacks.get(request.seq) === request.receive) {
+                pendingCallbacks.delete(request.seq);
+            }
+            networkScheduler.clear(timeoutKey);
+            if (callback) callback(error, body, meta);
+            return true;
+        },
+        check() {
+            if (settled) return false;
+            if (!current()) { request.finish(connectionError()); return false; }
+            if (performance.now() >= deadline) { request.finish(timeoutError()); return false; }
+            return true;
+        },
+        receive(error, body, meta) {
+            if (request.check()) request.finish(error, body, meta);
+        },
+    };
+    activeRequests.set(id, request);
+    if (timeout !== undefined) networkScheduler.setTimeoutTask(timeoutKey, duration, () => request.finish(timeoutError()));
+    return request;
+}
+
+async function sendWithContext(serviceName, methodName, bodyBytes, request, automaticFruitSaleScope, options = {}) {
     try {
-        ws.send(encoded);
-    } catch (err) {
-        if (callback) {
-            pendingCallbacks.delete(seq);
-            callback(err);
+        if (!request.check()) return false;
+        const beforeEncoding = sessionAuthorityError(serviceName, methodName)
+            || businessPauseError(serviceName, methodName);
+        if (beforeEncoding) { request.finish(beforeEncoding); return false; }
+        if (!request.check()) return false;
+        const preparedBody = await prepareMsgBody(bodyBytes);
+        if (!request.check()) return false;
+        const beforeSend = sessionAuthorityError(serviceName, methodName)
+            || businessPauseError(serviceName, methodName);
+        if (beforeSend) { request.finish(beforeSend); return false; }
+        if (automaticFruitSaleScope !== undefined) {
+            const store = getStoreModule();
+            const accountId = process.env.FARM_ACCOUNT_ID || '';
+            if (!store.isAutomationOn('sell', accountId) || store.getSellFruitScope(accountId) !== automaticFruitSaleScope
+                || store.getPauseRemainMs(accountId) > 0 || require('../services/own-quiet-priority').isActive()
+                || requestGovernor.urgentModeActive()) {
+                request.finish(Object.assign(new Error('自动出售设置或当前保护状态已变化'), { code: 'COMMERCE_PAUSED' }));
+                return false;
+            }
         }
+        if (options && Object.hasOwn(options, 'linkedHarvestGuard')) {
+            const error = require('../runtime/linked-account-wire').linkedHarvestSendError({
+                guard: options.linkedHarvestGuard, service: serviceName, method: methodName, body: bodyBytes,
+                account: String(process.env.FARM_ACCOUNT_ID || ''), gameGid: userState.gid, platform: CONFIG.platform,
+                types, store: getStoreModule(),
+            });
+            if (error) { request.finish(error); return false; }
+        }
+        // Recheck after all synchronous guards; their IO may consume the budget.
+        if (!request.check()) return false;
+        if (pendingCallbacks.size >= 10) {
+            request.finish(Object.assign(new Error(`请求队列已满: ${methodName} (pending=${pendingCallbacks.size})`), { isLocalRequestRejection: true }));
+            return false;
+        }
+        const seq = clientSeq;
+        const encoded = encodeMsg(serviceName, methodName, preparedBody, seq);
+        if (!request.check()) return false;
+        // No await or user guard between committing the wire identity and
+        // attempting send. A send attempt may have written bytes even if it
+        // throws, so its sequence must never be rolled back or reused.
+        clientSeq += 1;
+        request.seq = seq;
+        if (request.expectsReply) pendingCallbacks.set(request.seq, request.receive);
+        request.sent = true;
+        request.socket.send(encoded);
+        if (!request.expectsReply) request.finish();
+        return true;
+    } catch (error) {
+        if (request.check()) request.finish(error);
         return false;
     }
-    return true;
+}
+
+async function sendMsg(serviceName, methodName, bodyBytes, callback) {
+    // Direct Login keeps its existing lack of a response-timeout parameter.
+    return sendWithContext(serviceName, methodName, bodyBytes, createSendContext(methodName, callback));
+}
+
+let ranchSceneControl;
+let ranchSocket;
+let ranchSocketEpoch = 0;
+const ranchProcessIdentity = require('node:crypto').randomUUID();
+function getRanchSceneControl() {
+    if (!ranchSceneControl) ranchSceneControl = require('../runtime/ranch-scene-binding').bindRanchScene({
+        send: (service, method, body, timeout, options) => sendMsgAsync(service, method, body, timeout, options),
+        identity: () => {
+            const current = getWs();
+            if (current !== ranchSocket) { ranchSocket = current; ranchSocketEpoch++; }
+            return { key: `${ranchProcessIdentity}:${ranchSocketEpoch}`, connected: isConnected(), level: userState.level, revision: 0 };
+        },
+        profile: () => requestGovernor.getRequestProfile(), urgent: () => requestGovernor.urgentModeActive(),
+        onFarmRestored: () => networkEvents.emit('ranchSceneRestored'),
+    });
+    return ranchSceneControl;
+}
+function sendSceneAwareRpc(service, method, body, timeout, options) {
+    if (process.env.FARM_SESSION_ROLE === 'host') return sendMsgAsync(service, method, body, timeout, options);
+    return getRanchSceneControl().send(service, method, body, timeout, options);
 }
 
 /** Promise 版发送 */
 function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, options = {}) {
     return new Promise((resolve, reject) => {
-        const paused = businessPauseError(serviceName, methodName);
-        if (paused) { reject(paused); return; }
-        // 请求治理：硬预算过闸 + 异常画像（白名单放行；预算拒绝走正常错误路径）。
-        // 注意：被预算拦截的请求不会计入失败窗口，避免降速阈值自我强化。
-        const gate = requestGovernor.checkRequest(serviceName, methodName);
-        if (!gate.allowed) {
-            const governedError = new Error(`请求被治理器拦截(${gate.reason}): ${methodName}`);
-            // 结构化标记（严格布尔 + 白名单类别）：仅供本地读取观测/警告聚合识别。
-            // 不改错误文案、治理决策或发送流程；非预算拒绝不会走到这里。
-            if (GOVERNED_BUDGET_REASONS.has(gate.reason)) {
-                governedError.isGovernedRejection = true;
-                governedError.governedReason = gate.reason;
-            }
-            reject(governedError);
-            return;
-        }
-        if (!ws || ws.readyState !== WebSocket.OPEN) {
-            reject(new Error(`连接未打开: ${methodName}`));
-            return;
-        }
-
-        if (pendingCallbacks.size >= 10) {
-            reject(new Error(`请求队列已满: ${methodName} (pending=${pendingCallbacks.size})`));
-            return;
-        }
-
-        const seq = clientSeq;
-        const timeoutKey = `request_timeout_${seq}`;
-        let settled = false;
-
-        networkScheduler.setTimeoutTask(timeoutKey, timeout, () => {
-            if (settled) return;
-            settled = true;
-            pendingCallbacks.delete(seq);
-            // 连接已断时的超时/失败不计入异常窗口：那是重连伴生失败，不是风控信号
-            if (isConnected()) requestGovernor.recordSent(serviceName, methodName, false);
-            const pending = pendingCallbacks.size;
-            reject(new Error(`请求超时: ${methodName} (seq=${seq}, pending=${pending})`));
-        });
-
-        sendMsg(serviceName, methodName, bodyBytes, (err, body, meta) => {
-            networkScheduler.clear(timeoutKey);
-            if (settled) return;
-            settled = true;
+        const automaticFruitSaleScope = serviceName === 'gamepb.itempb.ItemService' && methodName === 'Sell'
+            ? options.automaticFruitSaleScope : undefined;
+        const friend = requestGovernor.isFriendRequest(serviceName, methodName, bodyBytes, userState.gid);
+        const request = createSendContext(methodName, (err, body, meta) => {
             if (err) {
-                if (isConnected() && err.code !== 'LOCAL_BUSINESS_PAUSED') {
-                    // 只允许调用方豁免明确的服务端业务错误。超时、断线、发送失败仍是
-                    // 真实通信异常，不能因为探测模式而从异常统计里消失。
-                    const breakerExempt = options.breakerExemptBusinessError === true
-                        && err.isServerBusinessError === true;
-                    requestGovernor.recordSent(
-                        serviceName,
-                        methodName,
-                        false,
-                        Date.now(),
-                        { breakerExempt }
-                    );
+                // A socket.send attempt can have written bytes even if it throws.
+                if (automaticFruitSaleScope !== undefined && !request.sent) err.isLocalRequestRejection = true;
+                if (request.current() && (request.sent || err.code === 'LOCAL_REQUEST_TIMEOUT')
+                    && err.code !== 'LOCAL_BUSINESS_PAUSED'
+                    && err.isSessionAuthorityRejection !== true && err.isLocalRequestRejection !== true) {
+                    const breakerExempt = options.breakerExemptBusinessError === true && err.isServerBusinessError === true;
+                    requestGovernor.recordSent(serviceName, methodName, false, Date.now(), { breakerExempt, friend });
                 }
                 reject(err);
             } else {
-                requestGovernor.recordSent(serviceName, methodName, true);
+                requestGovernor.recordSent(serviceName, methodName, true, Date.now(), { friend });
                 resolve({ body, meta });
             }
-        }).then((sent) => {
-            if (sent || settled) return;
-            networkScheduler.clear(timeoutKey);
-            settled = true;
-            if (isConnected()) requestGovernor.recordSent(serviceName, methodName, false);
-            reject(new Error(`发送失败: ${methodName}`));
-        }).catch((error) => {
-            if (settled) return;
-            networkScheduler.clear(timeoutKey);
-            pendingCallbacks.delete(seq);
-            settled = true;
-            reject(error);
-        });
+        }, timeout);
+        try {
+            if (!request.check()) return;
+            const authority = sessionAuthorityError(serviceName, methodName);
+            if (authority) { request.finish(authority); return; }
+            const paused = businessPauseError(serviceName, methodName);
+            if (paused) { request.finish(paused); return; }
+            // 请求治理：硬预算过闸 + 异常画像（白名单放行；预算拒绝走正常错误路径）。
+            // 注意：被预算拦截的请求不会计入失败窗口，避免降速阈值自我强化。
+            const gate = requestGovernor.checkRequest(serviceName, methodName, Date.now(), { friend });
+            if (!gate.allowed) {
+                const governedError = new Error(`请求被治理器拦截(${gate.reason}): ${methodName}`);
+                // 结构化标记（严格布尔 + 白名单类别）：仅供本地读取观测/警告聚合识别。
+                // 不改错误文案、治理决策或发送流程；非预算拒绝不会走到这里。
+                if (GOVERNED_BUDGET_REASONS.has(gate.reason)) {
+                    governedError.isGovernedRejection = true;
+                    governedError.governedReason = gate.reason;
+                }
+                // Local policy rejection must not enter the communication breaker.
+                governedError.isLocalRequestRejection = true;
+                request.finish(governedError);
+                return;
+            }
+            if (!request.check()) return;
+            if (pendingCallbacks.size >= 10) {
+                const error = new Error(`请求队列已满: ${methodName} (pending=${pendingCallbacks.size})`);
+                error.isLocalRequestRejection = true;
+                request.finish(error);
+                return;
+            }
+            sendWithContext(serviceName, methodName, bodyBytes, request, automaticFruitSaleScope, options).catch(error => request.finish(error));
+        } catch (error) { request.finish(error); }
     });
 }
 
@@ -448,6 +556,10 @@ function handleNotify(msg) {
         const event = types.EventMessage.decode(msg.body);
         const type = event.message_type || '';
         const eventBody = event.body;
+        try { sessionTransportHooks?.onRawNotify?.(type, eventBody); } catch { /* Preserve canonical notify handling. */ }
+
+        if (process.env.FARM_SESSION_ROLE !== 'host' && ranchSceneControl && type.includes('TaskInfoNotify')
+            && !ranchSceneControl.acceptsEvent('taskInfoNotify')) return;
 
         // 被踢下线
         if (type.includes('Kickout')) {
@@ -457,6 +569,7 @@ function handleNotify(msg) {
                 log('推送', `原因: ${notify.reason_message || '未知'}`);
                 networkEvents.emit('kickout', {
                     type,
+                    code: toNum(notify.reason),
                     reason: notify.reason_message || '未知',
                 });
             } catch { }
@@ -653,6 +766,8 @@ function handleNotify(msg) {
             return;
         }
 
+        if (PASSIVE_NOTIFICATIONS.has(type)) return;
+
         // 未识别推送绝不触发新接口或重试，只留一条有界证据给下一轮安全巡检。
         const safeType = String(type || '(empty)')
             .replace(/[^\w.$/-]/g, '?')
@@ -699,8 +814,39 @@ function buildLoginDeviceInfo(deviceProtocol) {
     };
 }
 
-async function sendLogin(onLoginSuccess, deviceProtocol) {
-    const body = types.LoginRequest.encode(types.LoginRequest.create({
+// 客户端 1.15 起登录拆成两段：先用 PlayerLogin 取账号信息，再用 PlayerSceneLogin
+// 进入农场场景。1.18 客户端继续发旧版 Login 会被网关按过期客户端踢下线
+// （KickoutNotify code=10「客户端版本过低」），所以按客户端版本二选一。
+function usesPlayerSceneLogin(clientVersion = CONFIG.clientVersion) {
+    const match = /^(\d+)\.(\d+)/.exec(String(clientVersion || '').trim());
+    if (!match) return false;
+    const major = Number(match[1]); const minor = Number(match[2]);
+    return major > 1 || (major === 1 && minor >= 15);
+}
+
+function isWechatPlatform() {
+    return ['wx', 'wechat'].includes(String(CONFIG.platform || '').toLowerCase());
+}
+
+function buildLoginBody(deviceProtocol, modern) {
+    const deviceInfo = buildLoginDeviceInfo(deviceProtocol);
+    if (modern) {
+        return types.PlayerLoginRequest.encode(types.PlayerLoginRequest.create({
+            sharer_id: toLong(0),
+            sharer_open_id: '',
+            device_info: deviceInfo,
+            share_cfg_id: toLong(0),
+            // 微信独立 Code 不提供入口场景；QQ 保留原入口场景值。
+            scene_id: isWechatPlatform() ? undefined : '1234567',
+            report_data: {
+                minigame_channel: isWechatPlatform() ? 'other' : 'other-qq',
+                minigame_platid: 2,
+            },
+            share_key: '',
+            game_scene_id: 1,
+        })).finish();
+    }
+    return types.LoginRequest.encode(types.LoginRequest.create({
         sharer_id: toLong(0),
         sharer_open_id: '',
         device_info: buildLoginDeviceInfo(deviceProtocol),
@@ -711,8 +857,31 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
             minigame_channel: 'other', minigame_platid: 2, req_id: '', trackid: '',
         },
     })).finish();
+}
 
-    await sendMsg('gamepb.userpb.UserService', 'Login', body, (err, bodyBytes, _meta) => {
+// 登录第二阶段：进入农场场景。场景登录完成前业务请求会被服务端拒绝。
+async function loginGameScene(globalSceneId = 1) {
+    const sceneId = Number(globalSceneId) || 1;
+    const body = types.PlayerSceneLoginRequest.encode(
+        types.PlayerSceneLoginRequest.create({ global_scene_id: sceneId })
+    ).finish();
+    const { body: replyBody } = await sendMsgAsync(
+        'gamepb.globalscenepb.GlobalSceneService', 'PlayerSceneLogin', body, 10000
+    );
+    const reply = types.PlayerSceneLoginReply.decode(replyBody);
+    if (toNum(reply.global_scene_id) !== sceneId) {
+        throw new Error(`场景登录回包异常: global_scene_id=${toNum(reply.global_scene_id)}`);
+    }
+    const serverTime = toNum(reply.server_time);
+    if (serverTime > 0) syncServerTime(serverTime > 1e12 ? serverTime : serverTime * 1000);
+    return reply;
+}
+
+async function sendLogin(onLoginSuccess, deviceProtocol) {
+    const modern = usesPlayerSceneLogin();
+    const body = buildLoginBody(deviceProtocol, modern);
+
+    await sendMsg('gamepb.userpb.UserService', modern ? 'PlayerLogin' : 'Login', body, async (err, bodyBytes, _meta) => {
         if (err) {
             log('登录', `失败: ${err.message}`);
             // 如果是验证失败，直接退出进程
@@ -722,8 +891,10 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
             }
             return;
         }
+        let stage = '解码登录回包';
         try {
-            const reply = types.LoginReply.decode(bodyBytes);
+            const reply = (modern ? types.PlayerLoginReply : types.LoginReply).decode(bodyBytes);
+            stage = '初始化登录会话';
             applyServerVersionInfo(reply.version_info);
             if (reply.basic) {
                 clearWsErrorState();
@@ -735,6 +906,7 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
                 userState.openId = String(reply.basic.open_id || '').trim();
                 userState.avatar = String(reply.basic.avatar_url || '').trim();
                 if (tsdkRuntime && userState.openId) {
+                    stage = '初始化安全组件';
                     tsdkRuntime.bindUser(userState.openId);
                     initialGamePackInfo = tsdkRuntime.getEncryptedInitInfo();
                     logAce('info', `ACE 用户身份已绑定：初始化凭据长度 ${initialGamePackInfo.length}`);
@@ -761,16 +933,32 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
                 }
                 logLoginSummary(loginTimeMs);
 
+                // 两段式登录必须先把农场场景登录完成，业务请求才能下发。
+                if (modern) {
+                    stage = '农场场景登录';
+                    try {
+                        await loginGameScene(1);
+                        log('登录', '农场场景登录完成');
+                    } catch (sceneError) {
+                        log('登录', `农场场景登录失败: ${sceneError.message}`, {
+                            module: 'system', event: 'login_scene_error', stage: 'scene',
+                        });
+                    }
+                }
+
                 // 登录后主动获取背包中的金豆豆数量
                 fetchGoldBeanFromBag();
 
             }
 
+            stage = '启动登录后服务';
             startHeartbeat();
             startAceService();
             if (onLoginSuccess) onLoginSuccess();
         } catch (e) {
-            log('登录', `解码失败: ${e.message}`);
+            logWarn('登录', `${stage}失败: ${e.message}`, { event: 'login_init_failed', stage });
+            networkEvents.emit('ws_error', { code: LOGIN_INIT_FAILED, message: stage });
+            stopNetwork();
         }
     });
 }
@@ -788,6 +976,8 @@ function startHeartbeat() {
 
     networkScheduler.setIntervalTask('heartbeat_interval', CONFIG.heartbeatInterval, () => {
         if (!userState.gid) return;
+        const socket = ws;
+        const generation = requestGeneration;
 
         const timeSinceLastResponse = Date.now() - lastHeartbeatResponse;
         if (timeSinceLastResponse > HEARTBEAT_TIMEOUT) {
@@ -812,6 +1002,7 @@ function startHeartbeat() {
             client_version: CONFIG.clientVersion,
         })).finish();
         sendMsgAsync('gamepb.userpb.UserService', 'Heartbeat', body).then(({ body: replyBody }) => {
+            if (ws !== socket || requestGeneration !== generation || !isConnected()) return;
             lastHeartbeatResponse = Date.now();
             heartbeatMissCount = 0;
             try {
@@ -854,6 +1045,7 @@ function closeCurrentWs({ terminate = false } = {}) {
     const current = ws;
     if (!current) return;
     ws = null;
+    rejectAllPendingRequests('连接已切换');
     current.removeAllListeners();
     try {
         if (terminate && typeof current.terminate === 'function') current.terminate();
@@ -908,17 +1100,8 @@ function connect(code, onLoginSuccess) {
         });
     }
 
-    // 输出自定义设备信息日志
     if (deviceProtocol && deviceProtocol.enabled) {
-        const deviceInfo = [
-            `品牌: ${deviceProtocol.deviceBrand || '未设置'}`,
-            `型号: ${deviceProtocol.deviceModel || '未设置'}`,
-            `MAC: ${deviceProtocol.deviceMac || '未设置'}`,
-            `设备ID: ${deviceProtocol.deviceId || '未设置'}`,
-            `IMEI: ${deviceProtocol.imei || '未设置'}`,
-        ].join(' | ');
-        const userAgent = String(deviceProtocol.userAgent || '').trim();
-        log('系统', `使用自定义设备协议登录\n${deviceInfo}\nUA: ${userAgent ? `${userAgent.substring(0, 100)}...` : '不发送'}`, {
+        log('系统', '已启用自定义设备配置', {
             module: 'network',
             event: '设备协议',
         });
@@ -932,11 +1115,14 @@ function connect(code, onLoginSuccess) {
     socket.binaryType = 'arraybuffer';
 
     socket.on('open', async () => {
+        if (ws !== socket) return;
         reconnectAttempts = 0;
         try {
             await startSecurityRuntime(deviceProtocol);
+            if (ws !== socket || networkStopped) return;
             await sendLogin(onLoginSuccess, deviceProtocol);
         } catch (error) {
+            if (ws !== socket) return;
             logWarn('ACE', `安全运行时启动失败，已中止登录：${error.message}`);
             networkEvents.emit('security_error', { message: error.message });
             stopSecurityRuntime('初始化失败');
@@ -945,11 +1131,13 @@ function connect(code, onLoginSuccess) {
     });
 
     socket.on('message', (data) => {
+        if (ws !== socket) return;
         handleMessage(Buffer.isBuffer(data) ? data : Buffer.from(data));
     });
 
     socket.on('close', (code, _reason) => {
-        if (ws === socket) ws = null;
+        if (ws !== socket) return;
+        ws = null;
         logWarn('系统', `[WS] 连接关闭 (code=${code})`);
         networkEvents.emit('disconnect', { code });
         cleanup();
@@ -957,6 +1145,7 @@ function connect(code, onLoginSuccess) {
     });
 
     socket.on('error', (err) => {
+        if (ws !== socket) return;
         const message = err && err.message ? String(err.message) : '';
         logWarn('系统', `[WS] 错误: ${message}`);
         const match = message.match(/Unexpected server response:\s*(\d+)/i);
@@ -971,9 +1160,9 @@ function connect(code, onLoginSuccess) {
 }
 
 function cleanup(reason = '网络清理') {
-    stopSecurityRuntime(reason);
     rejectAllPendingRequests(`请求已中断: ${reason}`);
     networkScheduler.clearAll();
+    stopSecurityRuntime(reason);
     // pendingCallbacks.clear();
 }
 
@@ -990,9 +1179,9 @@ function stopNetwork(reason = '停止网络') {
     networkStopped = true;
     savedLoginCallback = null;
     reconnectAttempts = 0;
-    stopSecurityRuntime(reason);
     rejectAllPendingRequests(`请求已中断: ${reason}`);
     networkScheduler.clearAll();
+    stopSecurityRuntime(reason);
     closeCurrentWs({ terminate: true });
     userState.gid = 0;
 }
@@ -1000,15 +1189,18 @@ function stopNetwork(reason = '停止网络') {
 function getWs() { return ws; }
 function isConnected() { return !!(ws && ws.readyState === WebSocket.OPEN); }
 
-const GOVERNED_BUDGET_REASONS = new Set(['budget_total', 'budget_method']);
+const GOVERNED_BUDGET_REASONS = new Set(['budget_total', 'budget_method', 'budget_friend']);
 function getAceStatus() {
     if (aceService) return aceService.getStatus();
     return tsdkRuntime ? { running: false, runtime: tsdkRuntime.getStatus() } : null;
 }
 
 module.exports = {
+    setSessionTransportHooks,
     connect, reconnect, cleanup, stopNetwork, getWs, isConnected,
-    sendMsg, sendMsgAsync,
+    sendMsg, sendMsgAsync: sendSceneAwareRpc,
+    withRanchScene: (callback, options) => getRanchSceneControl().run(callback, options),
+    getRanchSceneState: () => getRanchSceneControl().snapshot(),
     getUserState,
     getWsErrorState,
     getAceStatus,
@@ -1022,3 +1214,6 @@ module.exports = {
     applyServerVersionInfo,
     networkEvents,
 };
+
+require('../runtime/own-quiet-wire').install({ network: module.exports,
+    store: require('../models/store'), types: require('./proto').types, accountId: process.env.FARM_ACCOUNT_ID || '' });

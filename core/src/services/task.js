@@ -1,3 +1,27 @@
+
+// Persistent-session async operation tracking.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getTaskInfo = require('./business-state').wrapBusinessFunction('services/task.js:getTaskInfo', getTaskInfo);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  claimTaskReward = require('./business-state').wrapBusinessFunction('services/task.js:claimTaskReward', claimTaskReward);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  claimDailyReward = require('./business-state').wrapBusinessFunction('services/task.js:claimDailyReward', claimDailyReward);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  claimAllIllustratedRewards = require('./business-state').wrapBusinessFunction('services/task.js:claimAllIllustratedRewards', claimAllIllustratedRewards);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getTicketBalanceFromBag = require('./business-state').wrapBusinessFunction('services/task.js:getTicketBalanceFromBag', getTicketBalanceFromBag);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  checkAndClaimActives = require('./business-state').wrapBusinessFunction('services/task.js:checkAndClaimActives', checkAndClaimActives);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  checkAndClaimIllustratedRewards = require('./business-state').wrapBusinessFunction('services/task.js:checkAndClaimIllustratedRewards', checkAndClaimIllustratedRewards);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  doClaim = require('./business-state').wrapBusinessFunction('services/task.js:doClaim', doClaim);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  claimTasksFromList = require('./business-state').wrapBusinessFunction('services/task.js:claimTasksFromList', claimTasksFromList);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  checkAndClaimTasks = require('./business-state').wrapBusinessFunction('services/task.js:checkAndClaimTasks', checkAndClaimTasks);
+}
 /**
  * 任务系统服务 - 每日任务、成长任务、活跃奖励自动领取
  *
@@ -7,7 +31,7 @@
  * - 领取图鉴奖励（点券）
  * - 响应任务推送通知进行实时领取
  */
-const { isAutomationOn } = require('../models/store');
+const { isAutomationOn, getPauseRemainMs } = require('../models/store');
 const { sendMsgAsync, isConnected, networkEvents } = require('../utils/network');
 const { types } = require('../utils/proto');
 const { toLong, toNum, log, logWarn, sleep } = require('../utils/utils');
@@ -18,6 +42,8 @@ const { getItemById } = require('../config/gameConfig');
 // ---- 状态 ----
 
 let checking = false;
+let pendingTaskClaim = null;
+let taskSystemInitialized = false;
 let taskClaimDoneDateKey = '';
 let taskClaimLastAt = 0;
 
@@ -121,7 +147,7 @@ async function getTicketBalanceFromBag() {
       }
     }
     return 0;
-  } catch (_) {
+  } catch {
     return 0;
   }
 }
@@ -186,6 +212,25 @@ function analyzeTaskList(tasks, category = 'main') {
 }
 
 /**
+ * 本批候选按任务ID去重：仅保留正数且安全整数的ID，同ID保留首条。
+ * daily 回退与主线列表可能包含同一任务，重复领取会被服务端拒绝。
+ * seen 只在本次调用内使用，不引入跨批持久去重（新快照/新日仍可正常领取）。
+ */
+function uniqueClaimableTasks(formattedTasks) {
+  const list = Array.isArray(formattedTasks) ? formattedTasks : [];
+  const seen = new Set();
+  const unique = [];
+  for (const task of list) {
+    const id = task && task.id;
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    unique.push(task);
+  }
+  return unique;
+}
+
+/**
  * 构建每日任务列表（回退：从 tasks + growth_tasks 中筛选 task_type=2 的）
  */
 function buildDailyTasksForDebug(taskInfoRaw) {
@@ -246,6 +291,7 @@ async function checkAndClaimActives(actives) {
   let errors = 0;
 
   for (const active of list) {
+    if (getPauseRemainMs() > 0) break;
     const type = toNum(active.type);
     const rewards = active.rewards || [];
     const pending = rewards.filter((r) => toNum(r.status) === 2); // ActiveStatus.DONE = 2
@@ -288,7 +334,9 @@ async function checkAndClaimActives(actives) {
 
 async function checkAndClaimIllustratedRewards() {
   try {
+    if (getPauseRemainMs() > 0) return false;
     const beforeTicket = await getTicketBalanceFromBag();
+    if (getPauseRemainMs() > 0) return false;
     const reply = await claimAllIllustratedRewards();
     const allItems = [
       ...(Array.isArray(reply && reply.items) ? reply.items : []),
@@ -307,7 +355,7 @@ async function checkAndClaimIllustratedRewards() {
     taskClaimLastAt = Date.now();
     recordOperation('taskClaim', 1);
     return true;
-  } catch (_) {
+  } catch {
     return false;
   }
 }
@@ -319,8 +367,14 @@ async function checkAndClaimIllustratedRewards() {
  */
 async function doClaim(task) {
   try {
+    if (getPauseRemainMs() > 0) return false;
     const doShare = task.shareMultiple > 1;
     const shareLabel = doShare ? ` (${task.shareMultiple}倍)` : '';
+    try {
+      log('任务', `正在处理任务领奖：${task.desc}`, {
+        module: 'task', event: '任务领奖中', result: 'pending', taskId: task.id, automationCategory: 'task', logKind: 'progress',
+      });
+    } catch { /* Progress reporting cannot block the existing claim. */ }
     const result = await claimTaskReward(task.id, doShare);
     const items = result.items || [];
     const summary = items.length > 0 ? getRewardSummary(items) : '无';
@@ -337,14 +391,20 @@ async function doClaim(task) {
     recordOperation('taskClaim', 1);
     await sleep(300);
     return true;
-  } catch (_) {
+  } catch {
+    try {
+      logWarn('任务', '任务领取流程未完成，请根据后续任务状态核对结果', {
+        module: 'task', event: '任务领奖异常', result: 'error', automationCategory: 'task', logKind: 'error',
+      });
+    } catch { /* Preserve the original failure return. */ }
     return false;
   }
 }
 
 async function claimTasksFromList(tasks) {
   if (!isAutomationOn('task')) return;
-  for (const task of tasks) {
+  // 消费时再按ID去重一次：兼容旧胶囊 pending 里已持久化的重复行。
+  for (const task of uniqueClaimableTasks(tasks)) {
     await doClaim(task);
   }
 }
@@ -355,11 +415,14 @@ async function checkAndClaimTasks() {
   if (checking) return;
   if (!isAutomationOn('task')) return;
   if (!isConnected()) return;
+  if (getPauseRemainMs() > 0) return;
 
   checking = true;
 
   try {
+    require('./automation-observability').logAutomationQuery('task', '正在查询任务列表与领取资格');
     const reply = await getTaskInfo();
+    if (getPauseRemainMs() > 0) return;
     if (!reply.task_info) {
       checking = false;
       return;
@@ -367,12 +430,16 @@ async function checkAndClaimTasks() {
 
     const taskInfo = reply.task_info;
 
-    // 收集可领取任务
+    // 收集可领取任务：三组已格式化候选合并后按任务ID去重（同ID保留首条），
+    // 再从去重结果中筛出每日分类，供计数与结果日志使用。
     const dailyTasks = buildDailyTasksForDebug(taskInfo);
-    const dailyClaimable = analyzeTaskList(dailyTasks, 'daily');
-    const growthClaimable = analyzeTaskList(taskInfo.growth_tasks || [], 'growth');
-    const mainClaimable = analyzeTaskList(taskInfo.tasks || [], 'main');
-    const allClaimable = [...dailyClaimable, ...growthClaimable, ...mainClaimable];
+    const allClaimable = uniqueClaimableTasks([
+      ...analyzeTaskList(dailyTasks, 'daily'),
+      ...analyzeTaskList(taskInfo.growth_tasks || [], 'growth'),
+      ...analyzeTaskList(taskInfo.tasks || [], 'main'),
+    ]);
+    const dailyClaimable = allClaimable.filter((task) => task.category === 'daily');
+    if (!allClaimable.length) require('./automation-observability').logAutomationQuery('task', '任务查询完成：当前没有可领取任务');
 
     if (allClaimable.length > 0) {
       log('任务', `发现 ${allClaimable.length} 个可领取任务`, {
@@ -421,11 +488,11 @@ function onTaskInfoNotify(payload) {
   if (!payload) return;
   if (!isAutomationOn('task')) return;
 
-  const claimable = [
+  const claimable = uniqueClaimableTasks([
     ...analyzeTaskList(payload.daily_tasks || [], 'daily'),
     ...analyzeTaskList(payload.growth_tasks || [], 'growth'),
     ...analyzeTaskList(payload.tasks || [], 'main'),
-  ];
+  ]);
 
   const actives = payload.actives || [];
   const hasClaimable = claimable.length > 0;
@@ -438,25 +505,38 @@ function onTaskInfoNotify(payload) {
     });
   }
 
-  taskScheduler.setTimeoutTask('task_claim_debounce', 5000, async () => {
-    if (hasClaimable) await claimTasksFromList(claimable);
-    await checkAndClaimActives(actives);
-    await checkAndClaimIllustratedRewards();
-  });
+  pendingTaskClaim = { hasClaimable, claimable, actives };
+  taskScheduler.setTimeoutTask('task_claim_debounce', 5000, onTaskClaimTimer);
 }
 
 // ---- 生命周期 ----
 
+function onRanchSceneRestored() {
+  if (!taskSystemInitialized || !isAutomationOn('task')) return;
+  taskScheduler.setTimeoutTask('ranch_task_refresh', 1500, refreshTaskAfterRanch);
+}
+async function refreshTaskAfterRanch() {
+  if (!taskSystemInitialized || !isAutomationOn('task')) return;
+  const timing = require('../utils/behavior');
+  if (timing.ownHarvestIsDue() || timing.ownHarvestIsImminent(10000) || timing.stealIsDue() || timing.stealIsImminent(3000)) {
+    taskScheduler.setTimeoutTask('ranch_task_refresh', 10000, refreshTaskAfterRanch); return;
+  }
+  await checkAndClaimTasks();
+}
+
 function initTaskSystem() {
   cleanupTaskSystem();
+  taskSystemInitialized = true;
   networkEvents.on('taskInfoNotify', onTaskInfoNotify);
-  taskScheduler.setTimeoutTask('task_init_bootstrap', 15000, () => {
-    checkAndClaimTasks();
-  });
+  networkEvents.on('ranchSceneRestored', onRanchSceneRestored);
+  taskScheduler.setTimeoutTask('task_init_bootstrap', 15000, checkAndClaimTasks);
 }
 
 function cleanupTaskSystem() {
+  taskSystemInitialized = false;
+  pendingTaskClaim = null;
   networkEvents.off('taskInfoNotify', onTaskInfoNotify);
+  networkEvents.off('ranchSceneRestored', onRanchSceneRestored);
   taskScheduler.clearAll();
   checking = false;
 }
@@ -472,6 +552,8 @@ module.exports = {
   buildDailyTasksForDebug,
   buildGrowthTasks,
   summarizeDailyTaskProgress,
+  // 只读原始 TaskInfo：更新证据聚合用（真实一次读取，不经 catch 伪空的概览包装）。
+  getTaskInfo,
 
   getTaskClaimDailyState: () => ({
     key: 'task_claim',
@@ -507,7 +589,7 @@ module.exports = {
         completedCount: progressSummary.completedCount,
         totalCount: progressSummary.totalCount,
       };
-    } catch (_) {
+    } catch {
       return {
         key: 'task_claim',
         doneToday: false,
@@ -557,7 +639,7 @@ module.exports = {
         totalCount,
         tasks,
       };
-    } catch (_) {
+    } catch {
       return {
         key: 'growth_task',
         doneToday: false,
@@ -568,3 +650,34 @@ module.exports = {
     }
   },
 };
+
+async function onTaskClaimTimer() {
+  const pause = getPauseRemainMs();
+  if (pause > 0) {
+    taskScheduler.setTimeoutTask('task_claim_debounce', Math.max(5000, pause), onTaskClaimTimer);
+    return;
+  }
+  const payload = pendingTaskClaim; pendingTaskClaim = null;
+  if (!payload) return;
+  if (payload.hasClaimable) await claimTasksFromList(payload.claimable);
+  await checkAndClaimActives(payload.actives);
+  await checkAndClaimIllustratedRewards();
+}
+function bindTaskSessionState() {
+  if (taskSystemInitialized) networkEvents.on('taskInfoNotify', onTaskInfoNotify);
+  taskScheduler.bindTimeoutTask('ranch_task_refresh', refreshTaskAfterRanch);
+  taskScheduler.bindTimeoutTask('task_claim_debounce', onTaskClaimTimer);
+  taskScheduler.bindTimeoutTask('task_init_bootstrap', checkAndClaimTasks);
+}
+
+// Persistent-session data capsule. No handles, functions or in-flight work.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  const { registerDataState } = require('./business-state');
+  registerDataState('services/task.js', () => ({ checking, taskClaimDoneDateKey, taskClaimLastAt, pendingTaskClaim, taskSystemInitialized }), value => {
+      checking = value.checking;
+      taskClaimDoneDateKey = value.taskClaimDoneDateKey;
+      taskClaimLastAt = value.taskClaimLastAt;
+      pendingTaskClaim = value.pendingTaskClaim;
+      taskSystemInitialized = value.taskSystemInitialized;
+  }, { idle: () => !checking, bind: bindTaskSessionState, });
+}

@@ -1,3 +1,33 @@
+
+// Persistent-session async operation tracking.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  syncKnownFriendGidsFromRecentVisitorsOnce = require('./business-state').wrapBusinessFunction('services/friend-api.js:syncKnownFriendGidsFromRecentVisitorsOnce', syncKnownFriendGidsFromRecentVisitorsOnce);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  fetchQqFriendsByKnownGids = require('./business-state').wrapBusinessFunction('services/friend-api.js:fetchQqFriendsByKnownGids', fetchQqFriendsByKnownGids);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  fetchQqFriendsByLegacyMethod = require('./business-state').wrapBusinessFunction('services/friend-api.js:fetchQqFriendsByLegacyMethod', fetchQqFriendsByLegacyMethod);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getAllFriends = require('./business-state').wrapBusinessFunction('services/friend-api.js:getAllFriends', getAllFriends);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getAllFriendsObserved = require('./business-state').wrapBusinessFunction('services/friend-api.js:getAllFriendsObserved', getAllFriendsObserved);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  getApplications = require('./business-state').wrapBusinessFunction('services/friend-api.js:getApplications', getApplications);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  acceptFriends = require('./business-state').wrapBusinessFunction('services/friend-api.js:acceptFriends', acceptFriends);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  delFriend = require('./business-state').wrapBusinessFunction('services/friend-api.js:delFriend', delFriend);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  batchGetBasicInfo = require('./business-state').wrapBusinessFunction('services/friend-api.js:batchGetBasicInfo', batchGetBasicInfo);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  briefGetBasicInfo = require('./business-state').wrapBusinessFunction('services/friend-api.js:briefGetBasicInfo', briefGetBasicInfo);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  enterFriendFarm = require('./business-state').wrapBusinessFunction('services/friend-api.js:enterFriendFarm', enterFriendFarm);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  leaveFriendFarm = require('./business-state').wrapBusinessFunction('services/friend-api.js:leaveFriendFarm', leaveFriendFarm);
+  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
+  checkCanOperateRemote = require('./business-state').wrapBusinessFunction('services/friend-api.js:checkCanOperateRemote', checkCanOperateRemote);
+}
 const protobuf = require('protobufjs/minimal');
 const { parentPort } = require('node:worker_threads');
 const { CONFIG } = require('../config/config');
@@ -7,7 +37,7 @@ const {
   getFriendBlacklist,
   removeFriendFromCache,
 } = require('../models/store');
-const { sendMsgAsync } = require('../utils/network');
+const { sendMsgAsync, getUserState } = require('../utils/network');
 const { types } = require('../utils/proto');
 const { toLong, toNum, log, logWarn, randomDelay } = require('../utils/utils');
 const { getInteractRecords } = require('./interact');
@@ -310,6 +340,9 @@ async function syncKnownFriendGidsFromRecentVisitorsOnce(obs = null) {
     return getEffectiveKnownQqFriendGids();
   }
 
+  // Visitor bootstrap can consume one full RPC timeout and its 500 ms spacing.
+  // A bounded roster request can still use the direct friend endpoints.
+  if (obs?.requestTimeout && obs.requestTimeout(21_000) < 21_000) return getEffectiveKnownQqFriendGids();
   try {
     log('好友', '首次登录，尝试从访客记录获取好友GID...', {
       module: 'friend',
@@ -510,7 +543,7 @@ function handleFriendEnterError(gid, friendName, error) {
 // 异常不得改变业务结果；返回形状、部分成功、内部尝试顺序与错误文案
 // 全部保持。治理拒绝的识别只认 network.js 唯一构造点的结构化标记，
 // 不做文案匹配。
-function createFriendReadObservation() {
+function createFriendReadObservation(requestTimeout) {
   const rebuiltErrors = new WeakSet();
   const state = {
     attempts: 0,              // 内部逻辑读取尝试（分批/兜底/直连各计一次）
@@ -523,6 +556,7 @@ function createFriendReadObservation() {
   };
   return {
     state,
+    requestTimeout,
     noteTry() { state.attempts += 1; },
     markGoverned(err) {
       const info = getGovernedRejectionInfo(err);
@@ -584,6 +618,7 @@ async function fetchQqFriendsByKnownGids(obs = null) {
 
   const allFriends = [];
   for (let i = 0; i < gids.length; i += QQ_FRIEND_LIST_BATCH_SIZE) {
+    const timeout = obs?.requestTimeout?.();
     const batch = gids.slice(i, i + QQ_FRIEND_LIST_BATCH_SIZE);
     const payload = types.GetGameFriendsRequest.encode(
       types.GetGameFriendsRequest.create({ gids: batch.map(g => toLong(g)) })
@@ -594,7 +629,8 @@ async function fetchQqFriendsByKnownGids(obs = null) {
       const { body } = await sendMsgAsync(
         'gamepb.friendpb.FriendService',
         'GetGameFriends',
-        payload
+        payload,
+        timeout
       );
       const reply = types.GetAllFriendsReply.decode(body);
       allFriends.push(...extractReplyFriends(reply));
@@ -627,6 +663,7 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
   const errors = [];
 
   // Try SyncAll
+  const syncTimeout = obs?.requestTimeout?.();
   try {
     const SyncAllReq = types.SyncAllRequest || types.SyncAllFriendsRequest;
     const SyncAllRep = types.SyncAllReply || types.SyncAllFriendsReply;
@@ -637,7 +674,8 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
     const { body } = await sendMsgAsync(
       'gamepb.friendpb.FriendService',
       'SyncAll',
-      payload
+      payload,
+      syncTimeout
     );
     return extractReplyFriends(SyncAllRep.decode(body));
   } catch (err) {
@@ -647,6 +685,7 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
   }
 
   // Fallback: GetAll
+  const getAllTimeout = obs?.requestTimeout?.();
   try {
     if (!types.GetAllFriendsRequest || !types.GetAllFriendsReply) {
       throw new Error('GetAll 接口类型未加载');
@@ -658,7 +697,8 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
     const { body } = await sendMsgAsync(
       'gamepb.friendpb.FriendService',
       'GetAll',
-      payload
+      payload,
+      getAllTimeout
     );
     return extractReplyFriends(types.GetAllFriendsReply.decode(body));
   } catch (err) {
@@ -694,6 +734,7 @@ function recordRosterReply(reply, reqSeq) {
   latestSuccessfulSeq = seq;
   const friends = Array.isArray(reply) ? reply : extractReplyFriends(reply);
   const names = {};
+  const ranchSummaries = {};
   try {
     const { noteFriendName } = require('./friend-activity');
     for (const friend of friends) {
@@ -705,10 +746,18 @@ function recordRosterReply(reply, reqSeq) {
       noteFriendName(gid, name);
     }
   } catch { /* 名字缺失不影响名册快照 */ }
+  for (const friend of friends) {
+    const gid = toNum(friend?.gid);
+    const ranch = friend?.big_farm_status;
+    if (gid && ranch && (ranch.can_steal === true || ranch.can_help === true)) {
+      ranchSummaries[gid] = { canSteal: ranch.can_steal === true, canHelp: ranch.can_help === true };
+    }
+  }
   rosterSnapshot = {
     gids: normalizeFriendGids(friends.map(f => f && f.gid)).sort((a, b) => a - b),
     names,
     at: Date.now(),
+    ...(Object.keys(ranchSummaries).length && { ranchSummaries }),
   };
   return rosterSnapshot;
 }
@@ -720,17 +769,27 @@ function getRosterSnapshot() {
 /**
  * Get all friends. For QQ platform, try GetGameFriends first (with known GIDs),
  * then fall back to legacy methods. For WeChat, use GetAll directly.
- * 可选末参 observer：本次复合读取的独立观测回调，恰好报告一次
+ * 可选 observer 提供本次复合读取的独立观测，恰好报告一次
  * { ok, governedRejection, governedReasons, ordinaryFailure, partial, attempts }。
+ * 可选 requestTimeout 在每批及备用请求前检查调用方期限。
  * 回调异常不影响业务。
  * 原参数与返回形状不变，既有调用方零变化。
  */
-async function getAllFriends(_forceRefresh = false, observer = null) {
+async function getAllFriends(_forceRefresh = false, observer = null, requestTimeout) {
   const reqSeq = ++rosterReqSeq; // 本请求序号；仅成功出口可发布快照
-  const obs = createFriendReadObservation();
+  const obs = createFriendReadObservation(requestTimeout);
   let ok = false;
   try {
     const reply = await getAllFriendsObserved(reqSeq, obs);
+    if (!obs.state.partial && reqSeq === latestSuccessfulSeq) {
+      try {
+        const self = toNum(getUserState?.()?.gid);
+        const realFriends = extractReplyFriends(reply).filter(friend => friend && toNum(friend.gid) !== self
+          && !(toNum(friend.level) === 1 && (friend.name === '小小农夫' || friend.remark === '小小农夫')));
+        const count = normalizeFriendGids(realFriends.map(friend => friend.gid)).length;
+        require('./request-governor').setRosterSize?.(count);
+      } catch { /* Existing resident hosts may not support roster-based budgets yet. */ }
+    }
     ok = true;
     return reply;
   } catch (err) {
@@ -752,6 +811,7 @@ async function getAllFriendsObserved(reqSeq, obs) {
     // Try new API first
     const knownFriends = await fetchQqFriendsByKnownGids(obs);
     if (knownFriends.length > 0) {
+      obs.requestTimeout?.();
       syncKnownFriendGidsFromFriends(knownFriends);
       recordRosterReply(knownFriends, reqSeq);
       return buildFriendReply(knownFriends);
@@ -760,6 +820,7 @@ async function getAllFriendsObserved(reqSeq, obs) {
     // Fallback to legacy methods
     try {
       const fallbackFriends = dedupeFriendsByGid(await fetchQqFriendsByLegacyMethod(obs));
+      obs.requestTimeout?.();
       if (fallbackFriends.length > 0) {
         syncKnownFriendGidsFromFriends(fallbackFriends);
       } else if (getEffectiveKnownQqFriendGids().length === 0) {
@@ -775,6 +836,7 @@ async function getAllFriendsObserved(reqSeq, obs) {
       recordRosterReply(fallbackFriends, reqSeq);
       return buildFriendReply(fallbackFriends);
     } catch (err) {
+      obs.requestTimeout?.();
       if (getEffectiveKnownQqFriendGids().length === 0) {
         throw obs.rebuiltError(new Error(
           `QQ 好友列表获取失败，请先在好友页维护已知好友 GID 列表。${err.message}`
@@ -797,8 +859,10 @@ async function getAllFriendsObserved(reqSeq, obs) {
   const { body } = await sendMsgAsync(
     'gamepb.friendpb.FriendService',
     'GetAll',
-    payload
+    payload,
+    obs.requestTimeout?.()
   );
+  obs.requestTimeout?.();
   const reply = types.GetAllFriendsReply.decode(body);
   recordRosterReply(reply, reqSeq);
   return reply;
@@ -835,7 +899,7 @@ async function acceptFriends(gids) {
 /** Delete a friend by GID. */
 async function delFriend(gid) {
   const numericGid = toNum(gid);
-  if (!numericGid) throw new Error('无效的好友 GID');
+  if (!Number.isSafeInteger(numericGid) || numericGid <= 0) throw new Error('无效的好友 GID');
 
   const payload = types.DelFriendRequest.encode(
     types.DelFriendRequest.create({ friend_gid: toLong(numericGid) })
@@ -847,7 +911,7 @@ async function delFriend(gid) {
   );
   const reply = types.DelFriendReply.decode(body);
 
-  // Remove from local cache
+  require('./friend-land-analyzer').removeFriendFromListCache(numericGid);
   const accountId = process.env.FARM_ACCOUNT_ID || '';
   if (accountId) {
     removeFriendFromCache(accountId, numericGid);
@@ -946,12 +1010,14 @@ async function leaveFriendFarm(gid) {
 // 巡查证据：某账号的 CheckCanOperate 曾单段巡查内连续 12 次失败并连带
 // 触发降速；旧实现吞掉错误详情，业务拒绝/传输失败已不可分辨，catch 后
 // 静默放行使预检查失败完全不可见。
-// 这里只补一条脱敏诊断日志：不改请求次数、不加重试、不传治理豁免参数、
-// 返回语义原样。记录字段仅限固定事件名、错误类别（business=服务端业务
+// 诊断保持有界、不新增重试/治理豁免。已证实的服务端业务失败兼容放行，
+// 传输/预算/代次失败停止本次写推进，返回deferred交还既有调度。字段仅限
+// 固定事件名、错误类别（business=服务端业务
 // 错误 / transport=传输类错误）、操作号、可严格解析为十进制整数的服务端
 // 业务码（缺失或非严格十进制整数记 unknown）；错误原文、账号/好友身份与
 // 请求回包内容一律不落。诊断记录器自身抛错也只静默吞掉——绝不把原本的
 // 兜底返回变成 Promise 拒绝。
+const { strictServerBusinessError } = require('./operation-error-meta');
 const PRECHECK_FAILURE_EVENT = 'friend_precheck_failure';
 const MAX_PRECHECK_FAILURE_SIGNATURES = 16;
 const MAX_PRECHECK_FAILURE_LOGS = 32;
@@ -977,20 +1043,21 @@ function classifyPrecheckFailure(err) {
 
 /** 同一签名只记一次；签名表与日志总量各有固定上限，防未知错误码风暴。
  *  自身绝不抛错：诊断故障不得把 checkCanOperateRemote 的兜底返回变成拒绝。 */
-function recordPrecheckFailure(operationId, err) {
+function recordPrecheckFailure(operationId, err, inconclusive = false) {
   try {
     const info = classifyPrecheckFailure(err);
-    const signature = `${info.category}|${info.code}|${toNum(operationId)}`;
+    const signature = `${inconclusive ? 'inconclusive' : info.category}|${info.code}|${toNum(operationId)}`;
     if (precheckFailureSignatures.has(signature)) return;
     if (precheckFailureSignatures.size >= MAX_PRECHECK_FAILURE_SIGNATURES) return;
     if (precheckFailureLogCount >= MAX_PRECHECK_FAILURE_LOGS) return;
     precheckFailureSignatures.add(signature);
     precheckFailureLogCount += 1;
     log('好友',
-      `CheckCanOperate 预检查失败已兜底放行: category=${info.category} code=${info.code} operationId=${toNum(operationId)}`,
+      inconclusive ? `好友资格查询未返回结果（1000020，操作 ${toNum(operationId)}），以实际操作回执为准`
+        : `CheckCanOperate 预检查失败: category=${info.category} code=${info.code} operationId=${toNum(operationId)}`,
       {
         module: 'friend',
-        event: PRECHECK_FAILURE_EVENT,
+        event: inconclusive ? '好友资格查询' : PRECHECK_FAILURE_EVENT,
         category: info.category,
         serverCode: info.code,
         operationId: toNum(operationId),
@@ -1001,8 +1068,9 @@ function recordPrecheckFailure(operationId, err) {
 }
 
 /** Check whether we can perform a remote operation on a friend's farm. */
-async function checkCanOperateRemote(gid, operationId) {
+async function checkCanOperateRemote(gid, operationId, { requireConfirmation = false } = {}) {
   if (!types.CheckCanOperateRequest || !types.CheckCanOperateReply) {
+    if (requireConfirmation) return { canOperate: false, canStealNum: 0, deferred: true };
     return { canOperate: true, canStealNum: 0 };
   }
 
@@ -1024,8 +1092,17 @@ async function checkCanOperateRemote(gid, operationId) {
       canStealNum: toNum(reply.can_steal_num),
     };
   } catch (err) {
-    recordPrecheckFailure(operationId, err);
-    return { canOperate: true, canStealNum: 0 };
+    const businessError = strictServerBusinessError(err);
+    const inconclusive = businessError?.code === 1000020;
+    recordPrecheckFailure(operationId, err, inconclusive);
+    if (requireConfirmation) return { canOperate: false, canStealNum: 0, deferred: true };
+    if (inconclusive) {
+      return { canOperate: true, canStealNum: 0, inconclusiveOperationId: toNum(operationId) };
+    }
+    if (businessError) return { canOperate: true, canStealNum: 0 };
+    // An unconfirmed precheck is not permission to write. Keep the visit due
+    // for a fresh read through the existing scheduler, never replay here.
+    return { canOperate: false, canStealNum: 0, deferred: true };
   }
 }
 
@@ -1041,24 +1118,11 @@ function parseTimeToMinutes(timeStr) {
   return h * 60 + m;
 }
 
-/** Check if the current time falls within the friend quiet hours. */
+/** Daily quiet shares the same Beijing clock as automatic dispatch. */
 function inFriendQuietHours(now = new Date()) {
   const { getFriendQuietHours } = require('../models/store');
-  const quietHours = getFriendQuietHours();
-  if (!quietHours || !quietHours.enabled) return false;
-
-  const startMin = parseTimeToMinutes(quietHours.start);
-  const endMin = parseTimeToMinutes(quietHours.end);
-  if (startMin === null || endMin === null) return false;
-
-  const currentMin = now.getHours() * 60 + now.getMinutes();
-
-  if (startMin === endMin) return true; // All-day quiet
-  if (startMin < endMin) {
-    return currentMin >= startMin && currentMin < endMin;
-  }
-  // Crosses midnight (e.g. 23:00 - 03:00)
-  return currentMin >= startMin || currentMin < endMin;
+  const { getDailyQuietRemainMs } = require('../utils/pause-until');
+  return getDailyQuietRemainMs(getFriendQuietHours(), now.getTime()) > 0;
 }
 
 /** Clear all cooldown marks for invalid friend GIDs. */
@@ -1102,3 +1166,17 @@ module.exports = {
   extractVisitEnterBriefDogInfo,
   clearAllInvalidKnownFriendGidCooldown,
 };
+
+// Persistent-session data capsule. No handles, functions or in-flight work.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  const { registerDataState, restoreContainer } = require('./business-state');
+  registerDataState('services/friend-api.js', () => ({ hasInitializedFromVisitors, invalidKnownFriendGidCooldownUntil, rosterSnapshot, rosterReqSeq, latestSuccessfulSeq, precheckFailureSignatures, precheckFailureLogCount }), value => {
+      hasInitializedFromVisitors = value.hasInitializedFromVisitors;
+      restoreContainer(invalidKnownFriendGidCooldownUntil, value.invalidKnownFriendGidCooldownUntil);
+      rosterSnapshot = value.rosterSnapshot;
+      rosterReqSeq = value.rosterReqSeq;
+      latestSuccessfulSeq = value.latestSuccessfulSeq;
+      restoreContainer(precheckFailureSignatures, value.precheckFailureSignatures);
+      precheckFailureLogCount = value.precheckFailureLogCount;
+  }, { });
+}

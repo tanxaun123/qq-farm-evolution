@@ -124,11 +124,11 @@ function markOwnHarvestDueAt(ts) {
 }
 
 function ownHarvestIsDue(now = Date.now()) {
-  return ownHarvestDueAt > 0 && now >= ownHarvestDueAt;
+  return require('../services/own-quiet-priority').isActive() || (ownHarvestDueAt > 0 && now >= ownHarvestDueAt);
 }
 
 function ownHarvestIsImminent(withinMs = 3000, now = Date.now()) {
-  return ownHarvestDueAt > 0 && ownHarvestDueAt - now <= withinMs;
+  return require('../services/own-quiet-priority').isActive() || (ownHarvestDueAt > 0 && ownHarvestDueAt - now <= withinMs);
 }
 
 function getOwnHarvestDueAt() {
@@ -166,3 +166,13 @@ module.exports = {
   markIdleQuietUntil,
   isIdleQuiet,
 };
+
+// Persistent-session data capsule. No handles, functions or in-flight work.
+if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
+  const { registerDataState } = require('../services/business-state');
+  registerDataState('utils/behavior.js', () => ({ stealDueAt, ownHarvestDueAt, idleQuietUntil }), value => {
+      stealDueAt = value.stealDueAt;
+      ownHarvestDueAt = value.ownHarvestDueAt;
+      idleQuietUntil = value.idleQuietUntil;
+  }, { });
+}
