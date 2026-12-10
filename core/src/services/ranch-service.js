@@ -10,6 +10,8 @@ const social = require('./ranch-social');
 const handbook = require('./ranch-handbook');
 const cans = require('./ranch-task-cans');
 const policyTools = require('./ranch-policy');
+const { SUMMARY_MAX_AGE_MS, createFriendPatrol, ownDeadline } = require('./ranch-patrol');
+const { gaussianInt } = require('../utils/behavior');
 const LOCAL_CODES = new Set(['INVALID_ARGUMENT', 'GOODS_UNAVAILABLE', 'PURCHASE_LIMIT_EXCEEDED', 'INSUFFICIENT_BALANCE']);
 const error = (code, message) => Object.assign(new Error(message), { code });
 const QUOTE_TTL_MS = 60000;
@@ -19,11 +21,10 @@ const socketOrigins = new WeakMap();
 const EXPIRED_MESSAGE = '本次确认已到期，请重新核对数量和费用';
 // Scene entry, possible AllCells fallback, view reads, and two restoration attempts.
 const READ_CALLS = { animals: 5, overview: 7, tasks: 6, shop: 7, mallGift: 6 };
-const AUTOMATION_TICK_MS = 30000;
+const RECEIPT_RECHECK_MS = 30000;
 const CLEAN_CHECK_LIMIT = 4;
 const FRIEND_PANEL_TASK_ID = '300008';
 const FRIEND_PANEL_TASK_RECHECK_MS = 30000;
-const FRIEND_SUMMARY_MAX_AGE_MS = 90000;
 const FRIEND_SLOTS = policyTools.SLOTS.flatMap((slot, index) => slot.friend ? [index] : []);
 const AUTOMATION_LABELS = { harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
   addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
@@ -91,7 +92,7 @@ function selectRanchFriend(candidates, cursor, actions) {
     const target = candidates[index];
     const summary = target.ranchSummary;
     const age = now - summary?.observedAt;
-    if (needsSummary && !(age >= 0 && age <= FRIEND_SUMMARY_MAX_AGE_MS && actions.some(action =>
+    if (needsSummary && !(age >= 0 && age <= SUMMARY_MAX_AGE_MS && actions.some(action =>
       action === 'stealFriend' ? summary.canSteal === true : summary.canHelp === true))) continue;
     return { target, nextCursor: (index + 1) % candidates.length };
   }
@@ -144,10 +145,73 @@ function logAutomationResult(context, operation, fallback = 'error') {
 
 /** Intents are persisted before writes; a late response or process replacement never replays them. */
 function createRanchService({ network, file, now = Date.now, quoteNow = now, canAutomate = () => false,
-  getFriendTargets = () => [], canVisitFriend = () => true }) {
+  getFriendTargets = () => [], canVisitFriend = () => true, wallNow = Date.now, stealDelay = () => 0,
+  randomInterval = gaussianInt, scheduleChanged: notifyScheduler = () => {} }) {
   const sockets = new WeakMap();
   const inFlight = new Set();
   let autoRunning = false;
+  const patrol = createFriendPatrol({ now, wallNow, stealDelay });
+  let ownStage = { at: Infinity };
+  let friendHintAt = Infinity;
+  let friendRetryAt = 0;
+  let rosterGids = null;
+  let scheduleRecord;
+  let patrolOwner;
+
+  function scheduleChanged() {
+    try { notifyScheduler(); } catch { /* The next worker turn still reads the latest deadlines. */ }
+  }
+  function schedule() {
+    scheduleRecord ??= read();
+    const state = scheduleRecord.automation;
+    if (unresolved(scheduleRecord)) return { farm: true };
+    if (!state?.policy.enabled) return {};
+    updateOwner();
+    const { policy } = state;
+    const farm = policyTools.SLOTS.some(slot => !slot.friend && policyTools.slotEnabled(policy, slot));
+    const steal = policy.friendSteal;
+    const ownSlot = Number.isFinite(ownStage.at) && policyTools.SLOTS.find(slot => slot.key === ownStage.key);
+    const timedFarm = ownSlot && policyTools.slotEnabled(policy, ownSlot) && !manualReviewOwns(scheduleRecord, ownSlot);
+    const timedSteal = steal && !manualReviewOwns(scheduleRecord, policyTools.SLOTS.find(slot => slot.action === 'stealFriend'));
+    const knownStealAt = timedSteal ? Math.min(friendHintAt, patrol.nextStealAt()) : Infinity;
+    const offset = wallNow() - now();
+    // Only observed transitions can bring a shared check forward. The worker owns regular turns.
+    return { farm, help: policy.friendClean, steal, farmAt: timedFarm ? ownStage.at + offset : Infinity,
+      knownStealAt: knownStealAt + offset, stealAt: Math.max(friendRetryAt, knownStealAt) + offset,
+      partial: steal && (rosterGids === null || patrol.hasUnknownTimes(rosterGids)) };
+  }
+  function observeRoster(snapshot) {
+    const data = scheduleRecord ??= read();
+    if (!data.automation?.policy.enabled || !data.automation.policy.friendSteal || !canVisitFriend()) return;
+    updateOwner();
+    const self = patrolOwner;
+    const excluded = new Set(snapshot.ranchExcluded);
+    rosterGids = (snapshot.gids || []).map(String).filter(gid => gid !== self && !excluded.has(Number(gid)) && canVisitFriend(gid));
+    patrol.retain(rosterGids);
+    const rows = Object.entries(snapshot.ranchSummaries || {}).filter(([gid, hint]) =>
+      hint.canSteal && gid !== self && !excluded.has(Number(gid)) && canVisitFriend(gid))
+      .map(([gid, hint]) => ({ gid, ranchSummary: { ...hint, observedAt: snapshot.at } }));
+    const { target } = patrol.select(rows, 0, { steal: true });
+    friendHintAt = target ? now() : Infinity;
+    if (target && !autoRunning) scheduleChanged();
+  }
+  function observeOwn(snapshot, data) {
+    if (!data.automation?.policy.enabled) return;
+    updateOwner();
+    ownStage = ownDeadline(snapshot, data.automation.policy, now());
+  }
+  function updateOwner() {
+    const owner = String(network.getUserState().gid);
+    if (owner === patrolOwner) return;
+    patrolOwner = owner;
+    const record = scheduleRecord ??= read();
+    patrol.reset(record.friendPatrol?.owner === owner ? record.friendPatrol.transitions : []);
+    ownStage = { at: Infinity };
+    friendHintAt = Infinity;
+    friendRetryAt = 0;
+    rosterGids = null;
+  }
+
   function noteAutoStatus(slot, reason, revision, { friendName, failure } = {}) {
     if (reason && !Object.hasOwn(AUTO_STATUS, reason)) return;
     const failureStage = readStage(failure);
@@ -175,22 +239,26 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         ...(reason === 'read_failed' && { failureStage, failureKind, serverErrorCode }) }, result === 'paused');
   }
   function autoState(data) {
-    const state = data.automation || { policy: { ...policyTools.DEFAULT_POLICY }, revision: 0, nextAt: 0, cursor: 0, day: '', usage: {} };
+    const state = data.automation || { policy: { ...policyTools.DEFAULT_POLICY }, revision: 0, cursor: 0, day: '', usage: {} };
     try {
       state.policy = policyTools.normalizePolicy(state.policy, { fromStorage: true });
-      state.friendNextAt ??= 0;
+      // Discard v2.3.63's private clocks while preserving the rotation, caps and receipts.
+      delete state.nextAt;
+      delete state.friendNextAt;
       state.friendCursor ??= state.friendCursors?.stealFriend ?? state.friendCursors?.cleanFriend ?? 0;
-      if (!Number.isSafeInteger(state.revision) || state.revision < 0 || !Number.isSafeInteger(state.nextAt) || state.nextAt < 0
+      if (!Number.isSafeInteger(state.revision) || state.revision < 0
         || !Number.isSafeInteger(state.cursor) || state.cursor < 0 || !state.usage || typeof state.usage !== 'object' || Array.isArray(state.usage)
         || Object.entries(state.usage).some(([key, value]) => !/^(?:(?:buy|place|addGrass|sell):[1-9]\d*|smartFeed:(?:buy:1007|addGrass:7001))$/.test(key) || !/^\d{1,19}$/.test(String(value)))
-        || !Number.isSafeInteger(state.friendNextAt) || state.friendNextAt < 0
         || !Number.isSafeInteger(state.friendCursor) || state.friendCursor < 0)
         throw new Error('Invalid automation record');
     } catch { throw error('RANCH_STORAGE_ERROR', '自动化记录不完整，已暂停执行'); }
     if (state.day !== policyTools.dayKey(now())) { state.day = policyTools.dayKey(now()); state.usage = {}; }
     return state;
   }
-  function getAutomation() { return { ...autoState(read()), targetTypes: policyTools.targetTypes }; }
+  function getAutomation() {
+    updateOwner();
+    return { ...autoState(read()), targetTypes: policyTools.targetTypes, friendMaturities: patrol.upcoming() };
+  }
   function setAutomation(value) {
     const data = read(); const state = autoState(data);
     let policy;
@@ -199,13 +267,16 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const cursor = policy.eggSale && !state.policy.eggSale ? policyTools.SLOTS.findIndex(slot => slot.key === 'eggSale')
       : policy.smartFeed && !state.policy.smartFeed ? policyTools.SLOTS.findIndex(slot => slot.feed)
         : policy.sellProducts && !state.policy.sellProducts ? policyTools.SLOTS.findIndex(slot => slot.key === 'sellProducts') : state.cursor;
-    const nextAt = now() + AUTOMATION_TICK_MS;
-    data.automation = { ...state, policy, revision: state.revision + 1, nextAt, friendNextAt: nextAt, cursor };
+    data.automation = { ...state, policy, revision: state.revision + 1, cursor };
     if (!policy.enabled) delete data.automationStatuses;
     else if (data.automationStatuses) {
       for (const slot of policyTools.SLOTS) if (!policyTools.slotEnabled(policy, slot)) delete data.automationStatuses[slot.key];
     }
-    save(data); return { ...data.automation, targetTypes: policyTools.targetTypes };
+    ownStage = { at: Infinity };
+    friendRetryAt = 0;
+    save(data);
+    scheduleChanged();
+    return getAutomation();
   }
   function manualReviewOwns(data, slot) {
     if (!slot?.type && !slot?.feed && !slot?.friend && !['sell', 'claimMallGift'].includes(slot?.action)) return false;
@@ -262,6 +333,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     try { fs.writeFileSync(fd, JSON.stringify(data)); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
     try { fs.renameSync(temporary, target); } finally { fs.rmSync(temporary, { force: true }); }
+    scheduleRecord = data;
   }
   function visibleOperation(value, quote) {
     if (!value) return null;
@@ -410,6 +482,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         const detail = await rpc('friendDetail', { host_gid: host });
         context.assertCurrent();
         const friend = await stage('friendDetail', 'normalize', () => friends.describe(entry, detail, host, self));
+        updateOwner();
+        patrol.observe({ ...friend, detail });
         observedFriend = { ...friend, self };
         observedHoldId = read().friendCleanHolds?.[cleanHoldKey(self, host)]?.result.id;
         return await callback({ ...context, friend: { ...friend, entry, detail, self } });
@@ -430,7 +504,23 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         delete result.cleanHeld;
       }
     }
+    if (observedFriend && !autoRunning && !result.sceneRecoveryRequired && network.isConnected() && visitOrigin === origin()) {
+      // A patrol hint is advisory and cannot change the outcome of a manual operation.
+      try {
+        const data = read();
+        const transitions = patrol.transitions();
+        if ((transitions.length || data.friendPatrol) && (data.friendPatrol?.owner !== patrolOwner
+          || JSON.stringify(data.friendPatrol.transitions) !== JSON.stringify(transitions))) {
+          saveFriendPatrol(data, transitions);
+        }
+      } catch { /* Fresh reads can rebuild these predictions. */ }
+      scheduleChanged();
+    }
     return result;
+  }
+  function saveFriendPatrol(data, transitions = patrol.transitions()) {
+    data.friendPatrol = { owner: patrolOwner, transitions };
+    save(data);
   }
   function cleanHoldKey(owner, host) { return `${owner}:${host}`; }
   function friendCleanHeld(friend) {
@@ -494,6 +584,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   async function loadAction(initial, action, input, assertCurrent, rechecking = false, autoSlot, autoRevision, friend, activeScene) {
     if (friend && social.ACTIONS.has(action)) return { raw: null, plan: friend.taskPlan };
     if (friend) {
+      if (autoRevision !== undefined && action === 'stealFriend')
+        return { raw: null, plan: friends.plan(action, { ...friend,
+          stealable: friend.stealable.filter(offer => patrol.eligibleShelf(friend.host, offer)) }) };
       if (action === 'cleanFriend' && friendCleanHeld(friend))
         throw error('RANCH_RESULT_UNCONFIRMED', '本好友上次清理结果仍未知，原目标消失后才能再次清理');
       return { raw: null, plan: friends.plan(action, friend) };
@@ -592,6 +685,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         snapshot = await stage('state', 'normalize', () => model.normalizeState(raw, now()));
       }
       const data = read();
+      observeOwn(snapshot, data);
       const reconciled = reconcileObserved(data, raw, observedId);
       const giftReconciled = reconcileMallGift(data, raw, observedId);
       // An upgrade receipt may be lost on the same connection. Use the current
@@ -636,6 +730,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     }, READ_CALLS[scan ? 'shop' : view]);
     if (state.mallGift && model.ranchDay(state.serverTime) !== model.ranchDay(now()))
       throw error('RANCH_STATE_CHANGED', '牧场礼包已切换日期，请刷新后重试');
+    if (!autoRunning) scheduleChanged();
     return state;
   }
   async function prepare(action, input = {}, autoRevision, autoSlot, activeScene) {
@@ -843,7 +938,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
               const state = autoState(latest);
               if (manualReviewOwns(latest, policyTools.SLOTS[quote.autoSlot]) || !canAutomate() || state.revision !== quote.autoRevision || state.day !== quote.autoReservation.day
                 || !policyTools.isAutomaticActionEnabled(state.policy, plan.action, quote.autoSlot)
-                || (friend && !canVisitFriend(friend.host)))
+                || (friend && !canVisitFriend(friend.host))
+                || (plan.action === 'stealFriend' && !plan.friendOffers.every(offer => {
+                  const shelf = friend.stealable.find(row => row.ranchId === offer.ranchId && row.slot === offer.slot);
+                  return shelf && patrol.eligibleShelf(friend.host, shelf);
+                })))
                 throw Object.assign(error('RANCH_AUTOMATION_PAUSED', '自动化设置或额度日期已变化'), { isLocalRequestRejection: true });
             }
             if (plan.mallGiftDay && plan.mallGiftDay !== model.ranchDay(now()))
@@ -919,6 +1018,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
           if (result.outcome === 'not_sent') delete data.mallGiftAttempt;
           else if (result.outcome === 'confirmed') data.mallGiftAttempt.outcome = 'confirmed';
         }
+        if (snapshot) observeOwn(snapshot, data);
+        if (friend && result.outcome !== 'not_sent') patrol.consume(friend.host, plan.action, plan.friendOffers);
         if (snapshot && !plan.mallGiftDay) { data.lastObservedAt = now(); data.lastObservedOperationId = id; }
         try { save(data); } catch { result.storageWarning = true; }
         if (plan.action === 'sell' && result.outcome === 'confirmed') {
@@ -953,6 +1054,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       return { ...result, snapshot: null, refreshRequired: true,
         message: result.outcome === 'confirmed' ? '操作已确认，礼包日期已切换，请刷新' : result.message };
     }
+    if (!autoRunning) scheduleChanged();
     return result;
   }
   function acknowledge(id) {
@@ -1098,7 +1200,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     }
     if (quote.plan?.upgradeTarget && quote.origin === origin()) {
       const at = quoteNow();
-      if (at - (quote.upgradeCheckedAt ?? quote.at) >= AUTOMATION_TICK_MS) {
+      if (at - (quote.upgradeCheckedAt ?? quote.at) >= RECEIPT_RECHECK_MS) {
         quote.upgradeCheckedAt = at;
         save(data);
         await getState('animals');
@@ -1115,7 +1217,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         deferCleanRecheck(quote.id, currentOrigin);
         return { skipped: true };
       }
-      if (!canVisitFriend(host) || at - (quote.cleanCheckedAt ?? quote.at) < (checks < 3 ? AUTOMATION_TICK_MS : 5 * 60000))
+      if (!canVisitFriend(host) || at - (quote.cleanCheckedAt ?? quote.at) < (checks < 3 ? RECEIPT_RECHECK_MS : 5 * 60000))
         return { skipped: true };
       quote.cleanChecks = checks + 1;
       quote.cleanCheckedAt = at;
@@ -1130,7 +1232,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     if (quote.plan?.mallGiftDay && mallGiftAttempt(data, model.ranchDay(now()))?.id === quote.id) {
       const at = quoteNow();
       const checks = quote.mallGiftChecks || 0;
-      if (checks >= 3 || at - (quote.mallGiftCheckedAt ?? quote.at) < AUTOMATION_TICK_MS) return { skipped: true };
+      if (checks >= 3 || at - (quote.mallGiftCheckedAt ?? quote.at) < RECEIPT_RECHECK_MS) return { skipped: true };
       quote.mallGiftChecks = checks + 1;
       quote.mallGiftCheckedAt = at;
       save(data);
@@ -1179,9 +1281,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         ...(quoteId && { operationNotSent: true, quoteId }) };
     }
   }
-  async function friendCandidates() {
+  async function friendCandidates(useKnownRoster = false) {
     const self = String(network.getUserState().gid);
-    const roster = await stage('friendRoster', 'request', getFriendTargets);
+    const roster = await stage('friendRoster', 'request', () => getFriendTargets(useKnownRoster));
     if (!Array.isArray(roster)) return [];
     const targets = new Map();
     for (const row of roster) {
@@ -1264,7 +1366,6 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const slot = policyTools.SLOTS.findIndex(row => row.key === 'sellProducts');
       if (manualReviewOwns(data, policyTools.SLOTS[slot])) return;
       state.cursor = slot;
-      state.nextAt = Math.min(state.nextAt, now() + AUTOMATION_TICK_MS);
       data.automation = state;
       save(data);
     } catch { /* The saved regular schedule can continue. */ }
@@ -1290,69 +1391,58 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       throw failure;
     }
   }
-  async function automateFriends(state, slots, markOperationNotSent) {
-    const { SLOTS } = policyTools;
-    const handled = new Set();
+  async function automateFriend(state, index, markOperationNotSent) {
+    const slot = policyTools.SLOTS[index];
+    const action = slot.action;
+    const steal = action === 'stealFriend';
     let target;
+    let candidates;
     let nextCursor = state.friendCursor;
-    let interval = state.policy.intervalMinutes * 60000;
+    let scouting = false;
     try {
-      const candidates = await friendCandidates();
+      candidates = await friendCandidates(steal && patrol.nextStealAt() <= now());
       const latest = read();
       if (!canAutomate() || !canVisitFriend() || unresolved(latest) || latest.automation?.revision !== state.revision)
         return { skipped: true };
-      if (!candidates.length) {
-        for (const slot of slots) noteAutoStatus(SLOTS[slot], 'no_ranch_friends', state.revision);
-        return { skipped: true };
-      }
-      ({ target, nextCursor } = selectRanchFriend(candidates, state.friendCursor, slots.map(slot => SLOTS[slot].action)));
+      rosterGids = candidates.map(row => row.gid);
+      patrol.retain(rosterGids);
+      ({ target, nextCursor, scouting } = patrol.select(candidates, state.friendCursor, { steal, help: !steal, discover: true }));
       if (!target) {
-        for (const slot of slots) noteAutoStatus(SLOTS[slot], 'no_friend_targets', state.revision);
+        noteAutoStatus(slot, candidates.length ? 'no_friend_targets' : 'no_ranch_friends', state.revision);
         return { skipped: true };
       }
       const scan = await visitFriend(target.gid, async scene => {
-        const results = [];
         const friendName = target.name || String(scene.friend.name || '').slice(0, 42);
-        for (const slot of slots) {
-          const { action } = SLOTS[slot];
-          const targets = action === 'stealFriend' ? scene.friend.stealable : scene.friend.hazards;
-          if (action === 'cleanFriend' && friendCleanHeld(scene.friend)) {
-            noteAutoStatus(SLOTS[slot], 'result_unconfirmed', state.revision, { friendName });
-            handled.add(slot);
-            continue;
-          }
-          if (!targets.length) {
-            noteAutoStatus(SLOTS[slot], 'no_friend_targets', state.revision, { friendName });
-            handled.add(slot);
-            continue;
-          }
-          const operation = await performAutomatic({ action, input: { hostGid: target.gid } },
-            state.revision, slot, friendName, markOperationNotSent, scene);
-          results.push(operation);
-          noteAutoStatus(SLOTS[slot], undefined, state.revision);
-          handled.add(slot);
-          if (operation.outcome !== 'confirmed' || operation.storageWarning) break;
+        if (!steal && friendCleanHeld(scene.friend)) {
+          patrol.consume(target.gid, action);
+          noteAutoStatus(slot, 'result_unconfirmed', state.revision, { friendName });
+          return {};
         }
-        return { results };
-      }, slots.length > 1 ? 8 : 7);
-      const steal = scan.results.find(operation => operation.action === 'stealFriend');
-      if (steal) scheduleProductSale(state.revision, { ...steal, sceneRecoveryRequired: scan.sceneRecoveryRequired });
-      if (!scan.results.length) return { skipped: true, sceneRecoveryRequired: scan.sceneRecoveryRequired };
-      return { ...scan.results[0], results: scan.results, sceneRecoveryRequired: scan.sceneRecoveryRequired };
+        const targets = steal ? scene.friend.stealable : scene.friend.hazards;
+        if (!targets.length) {
+          noteAutoStatus(slot, 'no_friend_targets', state.revision, { friendName });
+          return {};
+        }
+        if (steal && !targets.some(offer => patrol.eligibleShelf(target.gid, offer))) return {};
+        const operation = await performAutomatic({ action, input: { hostGid: target.gid } },
+          state.revision, index, friendName, markOperationNotSent, scene);
+        noteAutoStatus(slot, undefined, state.revision);
+        return { operation };
+      });
+      patrol.finishTurn(scouting);
+      if (!scan.operation) return { skipped: true, sceneRecoveryRequired: scan.sceneRecoveryRequired };
+      const result = { ...scan.operation, results: [scan.operation], sceneRecoveryRequired: scan.sceneRecoveryRequired };
+      if (steal) scheduleProductSale(state.revision, result);
+      return result;
     } catch (failure) {
       if (failure.code === 'RANCH_AUTOMATION_PAUSED') throw failure;
       const reason = failure.code === 'RANCH_FRIEND_UNAVAILABLE' ? 'friend_unavailable' : AUTO_SCAN_REASONS[failure.code]
         || (failure.isGovernedRejection ? 'request_budget' : 'read_failed');
-      if (['farm_priority', 'request_budget', 'scene_recovery', 'scene_busy'].includes(reason)) {
-        // An interrupted visit can be retried on the next worker tick without losing its place.
-        if (!handled.size) {
-          nextCursor = state.friendCursor;
-        }
-        interval = AUTOMATION_TICK_MS;
-      }
-      for (const slot of slots) {
-        if (!handled.has(slot)) noteAutoStatus(SLOTS[slot], reason, state.revision, { friendName: target?.name, failure });
-      }
+      const deferred = ['farm_priority', 'request_budget', 'scene_recovery', 'scene_busy'].includes(reason);
+      if (deferred) nextCursor = state.friendCursor;
+      else if (target) patrol.unavailable(target.gid);
+      if (steal && (deferred || !target)) friendRetryAt = now() + randomInterval(3000, 12_000);
+      noteAutoStatus(slot, reason, state.revision, { friendName: target?.name, failure });
       if (reason === 'friend_unavailable') return { skipped: true };
       throw failure;
     } finally {
@@ -1360,15 +1450,18 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       if (latest.automation?.revision === state.revision) {
         latest.automation.friendCursor = nextCursor;
         latest.automation.friendRotationPending = false;
-        latest.automation.friendNextAt = now() + interval;
-        save(latest);
+        if (candidates && state.policy.friendSteal)
+          friendHintAt = patrol.select(candidates, nextCursor, { steal: true }).target ? now() : Infinity;
+        saveFriendPatrol(latest);
       }
     }
   }
-  async function automate(markOperationNotSent) {
+  async function automate(markOperationNotSent, lane = 'farm') {
     if (autoRunning || !canAutomate()) return { skipped: true };
+    updateOwner();
     const data = read(); const state = autoState(data);
     if (unresolved(data)) {
+      if (lane !== 'farm') return { skipped: true };
       for (const slot of FRIEND_SLOTS) {
         if (state.policy.enabled && policyTools.slotEnabled(state.policy, policyTools.SLOTS[slot]))
           noteAutoStatus(policyTools.SLOTS[slot], 'result_unconfirmed', state.revision);
@@ -1376,35 +1469,32 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       autoRunning = true;
       try { return await recheckUnknownOperation(read()); } finally { autoRunning = false; }
     }
-    if (!state.policy.enabled || Math.min(state.nextAt, state.friendNextAt) > now()) return { skipped: true };
+    if (!state.policy.enabled || !['farm', 'help', 'steal'].includes(lane)) return { skipped: true };
     autoRunning = true;
     let viewedSlot;
     let attemptingAction = false;
     try {
       const { SLOTS } = policyTools;
-      const friendSlots = [];
-      if (state.friendNextAt <= now()) {
-        for (const index of FRIEND_SLOTS) {
-          const slot = SLOTS[index];
-          if (!policyTools.slotEnabled(state.policy, slot)) continue;
-          if (!canVisitFriend()) noteAutoStatus(slot, 'friend_quiet', state.revision);
-          else if (manualReviewOwns(data, slot)) noteAutoStatus(slot, 'manual_review', state.revision);
-          else friendSlots.push(index);
+      if (lane !== 'farm') {
+        const help = lane === 'help';
+        const index = SLOTS.findIndex(slot => slot.action === (help ? 'cleanFriend' : 'stealFriend'));
+        const slot = SLOTS[index];
+        if (!policyTools.slotEnabled(state.policy, slot) || (!help && friendRetryAt > now())) return { skipped: true };
+        if (!canVisitFriend() || manualReviewOwns(data, slot)) {
+          noteAutoStatus(slot, canVisitFriend() ? 'manual_review' : 'friend_quiet', state.revision);
+          return { skipped: true };
         }
+        return await automateFriend(state, index, markOperationNotSent);
       }
       const eligibleSlots = SLOTS.flatMap((slot, index) =>
         !slot.friend && policyTools.slotEnabled(state.policy, slot) && !manualReviewOwns(data, slot) ? [index] : []);
-      const ownDue = state.nextAt <= now() && eligibleSlots.length > 0;
-      if (friendSlots.length && (!ownDue || state.friendNextAt <= state.nextAt))
-        return await automateFriends(state, friendSlots, markOperationNotSent);
-      if (!ownDue) return { skipped: true };
-      const cursor = eligibleSlots.find(i => i >= state.cursor % SLOTS.length) ?? eligibleSlots[0];
-      state.cursor = (cursor + 1) % SLOTS.length;
-      // The configured interval is for the rotation. Each tick still admits only one turn.
+      if (!eligibleSlots.length) return { skipped: true };
       const at = now();
-      const turnInterval = Math.max(AUTOMATION_TICK_MS, state.policy.intervalMinutes * 60000 / eligibleSlots.length);
-      const scheduledAt = Math.max(state.nextAt, at - AUTOMATION_TICK_MS);
-      state.nextAt = Math.max(at + AUTOMATION_TICK_MS, Math.floor(scheduledAt + turnInterval));
+      const regularSlot = eligibleSlots.find(i => i >= state.cursor % SLOTS.length) ?? eligibleSlots[0];
+      const timedSlot = ownStage.at <= at ? eligibleSlots.find(i => SLOTS[i].key === ownStage.key) : undefined;
+      ownStage = { at: Infinity };
+      const cursor = timedSlot ?? regularSlot;
+      if (cursor === regularSlot) state.cursor = (cursor + 1) % SLOTS.length;
       data.automation = state; save(data);
       viewedSlot = SLOTS[cursor];
       const giftAttempt = viewedSlot.key === 'mallGift' && mallGiftAttempt(data, model.ranchDay(at));
@@ -1439,7 +1529,6 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
           const latest = read(); const current = autoState(latest);
           if (current.revision === state.revision) {
             current.cursor = SLOTS.findIndex(row => row.action === 'claimTasks');
-            current.nextAt = Math.min(current.nextAt, now() + 30000);
             latest.automation = current; save(latest);
           }
         }
@@ -1451,7 +1540,6 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
             if (current.revision === state.revision) {
               // Use a fresh feeding turn after buying, or resume a slot deferred by an urgent feed.
               current.cursor = selected.action === 'buy' ? slot : cursor;
-              if (selected.action === 'buy') current.nextAt = Math.min(current.nextAt, now() + 30000);
               latest.automation = current; save(latest);
             }
           } catch { /* The regular timer can continue even if its priority update fails. */ }
@@ -1460,22 +1548,37 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       }
       return { skipped: true };
     } catch (failure) {
-      if (!attemptingAction && viewedSlot && canAutomate()) {
-        const reason = Object.hasOwn(AUTO_SCAN_REASONS, failure.code) ? AUTO_SCAN_REASONS[failure.code] : 'read_failed';
+      if (viewedSlot && canAutomate() && (!attemptingAction || AUTO_SCAN_REASONS[failure.code] || failure.isGovernedRejection)) {
+        const reason = AUTO_SCAN_REASONS[failure.code] || (failure.isGovernedRejection ? 'request_budget' : 'read_failed');
         noteAutoStatus(viewedSlot, reason, state.revision, { failure });
+        if (['farm_priority', 'request_budget', 'scene_recovery', 'scene_busy'].includes(reason)) {
+          const latest = read();
+          if (latest.automation?.revision === state.revision) {
+            latest.automation.cursor = policyTools.SLOTS.indexOf(viewedSlot);
+            save(latest);
+          }
+        }
       }
       throw failure;
     } finally { autoRunning = false; }
   }
-  return { getState: (view, shopId) => safe(() => getState(view, shopId, undefined, true)), getFriend: host => safe(() => getFriend(host)),
+  return { schedule, observeRoster, getState: (view, shopId) => safe(() => getState(view, shopId, undefined, true)), getFriend: host => safe(() => getFriend(host)),
     getCleanOperation: id => safe(() => getCleanOperation(id), false),
     reportFriendPanel: () => safe(reportFriendPanel),
     runFriendTask: (...args) => safe(() => runFriendTask(...args), false),
     runOwnTask: (...args) => safe(() => runOwnTask(...args), false),
     prepare: (action, input, revision, slot) => safe(() => prepare(action, input, revision, slot)),
-    getAutomation: () => safe(getAutomation), setAutomation: value => safe(() => setAutomation(value)), automate: () => safe(automate, false),
+    getAutomation: () => safe(getAutomation), setAutomation: value => safe(() => setAutomation(value)), automate: lane => safe(mark => automate(mark, lane), false),
     execute: id => safe(markOperationNotSent => execute(id, markOperationNotSent)),
     cancel: (...args) => safe(() => cancel(...args)), acknowledge: (...args) => safe(() => acknowledge(...args)) };
+}
+function rosterTargets(snapshot) {
+  if (!snapshot) return [];
+  const excluded = new Set(snapshot.ranchExcluded);
+  return snapshot.gids.filter(gid => !excluded.has(gid)).map(gid => {
+    const hint = snapshot.ranchSummaries?.[gid];
+    return { gid: String(gid), name: snapshot.names?.[gid], ranchSummary: hint && { ...hint, observedAt: snapshot.at } };
+  });
 }
 let instance;
 function service() {
@@ -1485,34 +1588,39 @@ function service() {
     const suffix = crypto.createHash('sha256').update(account).digest('hex').slice(0, 24);
     instance = createRanchService({ network: require('../utils/network'),
       canAutomate: () => typeof automationAdmission === 'function' && automationAdmission(),
-      getFriendTargets: async () => {
+      getFriendTargets: async useKnownRoster => {
         const { getRosterSnapshot } = require('./friend-api');
-        const previous = getRosterSnapshot();
-        const age = Date.now() - previous?.at;
-        const friends = await require('./friend-land-analyzer').getFriendsList(
-          !(age >= 0 && age <= FRIEND_SUMMARY_MAX_AGE_MS), { throwOnError: true });
-        const roster = getRosterSnapshot();
-        if (!roster) return friends;
-        return friends.map(row => {
-          const summary = roster.ranchSummaries?.[row.gid];
-          return { ...row, ranchSummary: summary && { ...summary, observedAt: roster.at } };
-        });
+        let roster = getRosterSnapshot();
+        const age = Date.now() - roster?.at;
+        if (!roster || (!useKnownRoster && !(age >= 0 && age <= SUMMARY_MAX_AGE_MS))) {
+          await require('./friend-land-analyzer').getFriendsList(true, { throwOnError: true });
+          roster = getRosterSnapshot();
+        }
+        return rosterTargets(roster);
       },
       canVisitFriend: gid => !require('./friend-api').inFriendQuietHours()
         && (gid === undefined || !require('../models/store').getFriendBlacklist(account).some(value => String(value) === gid)),
       file: () => require('../config/runtime-paths').getDataFile(`ranch-operations-${suffix}.json`),
       // Heartbeat clock corrections affect game rules, not the user's review window.
+      stealDelay: () => require('../models/store').getStealDelaySeconds(account) * 1000,
+      scheduleChanged: () => automationWake?.(),
       quoteNow: () => Math.floor(performance.timeOrigin + performance.now()),
-      now: () => require('../utils/utils').getServerTimeSec() * 1000 });
+      now: () => require('../utils/utils').getServerTimeMs() });
   }
   return instance;
 }
 let automationAdmission;
+let automationWake;
 module.exports = { createRanchService, planIdentity, sumItems,
   runRanchFriendTask: (...args) => service().runFriendTask(...args),
   runRanchOwnTask: (...args) => service().runOwnTask(...args),
-  bindRanchAutomation: callback => { automationAdmission = callback; },
-  runRanchAutomation: () => service().automate(), getRanchAutomation: () => service().getAutomation(),
+  bindRanchAutomation: (callback, wake) => {
+    automationAdmission = callback;
+    automationWake = wake;
+    require('./friend-api').setRanchRosterListener(snapshot => instance?.observeRoster(snapshot));
+  },
+  getRanchSchedule: () => service().schedule(),
+  runRanchAutomation: lane => service().automate(lane), getRanchAutomation: () => service().getAutomation(),
   setRanchAutomation: value => service().setAutomation(value),
   getRanchState: (...args) => service().getState(...args), getRanchFriend: host => service().getFriend(host), prepareRanchAction: (...args) => service().prepare(...args),
   getRanchCleanOperation: id => service().getCleanOperation(id),
