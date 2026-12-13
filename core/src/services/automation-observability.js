@@ -26,6 +26,7 @@ const MILK_ACTIONS = { createShop: '创建店铺', renameShop: '修改店名', h
   craft: '制作奶茶', claimWages: '领取工资', interact: '完成互动', exchange: '兑换商品',
   fundClaim: '领取基金奖励', shareDaily: '领取每日分享奖励', shareFirst: '领取首次分享奖励', shareMilestones: '领取快乐值奖励' };
 const ACTIVITY_ACTIONS = {
+  travel_album: '宠物游历：领取明信片图册奖励', travel_pass: '川蜀纪行：领取免费档奖励',
   dog_feed: '守卫犬：投喂狗粮',
   solar_claim: '节日签到：领取奖励', solar_answer: '节日答题：答对并领取奖励', solar_season: '季度图鉴：领取奖励',
   qingmei_seed: '青梅活动：领取种子', qingmei_wine: '青梅活动：售出青梅酿',
@@ -33,10 +34,11 @@ const ACTIVITY_ACTIONS = {
 };
 const RANCH_FRIEND_ACTIONS = { stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
 // Call only after a positive action is confirmed, never for a query or replay.
-function logActivityAction(action, count) {
+function logActivityAction(action, count, receipt) {
   if (!Object.hasOwn(ACTIVITY_ACTIONS, action) || !(Number(count) > 0)) return false;
   require('../utils/utils').log('活动', ACTIVITY_ACTIONS[action], {
     module: 'activity', event: 'activity_confirmed', action, count: Number(count), result: 'ok',
+    ...(receipt && { actionReceipt: { id: receipt.id, at: receipt.at } }),
   });
   return true;
 }
@@ -138,11 +140,21 @@ function observeAutomationLog(accountId, tag, message, isWarn, meta = {}, record
   if (['mall', 'shop'].includes(normalized.module)) normalized.module = 'warehouse';
   if (action) {
     normalized.logKind = 'action';
-    try { (record || require('./daily-events').recordAutomationEvent)(accountId, action.category, action.message, action.level); }
+    const receipt = meta.event === 'activity_confirmed' ? meta.actionReceipt : undefined;
+    delete normalized.actionReceipt;
+    try { (record || require('./daily-events').recordAutomationEvent)(accountId, action.category, action.message, action.level, receipt); }
     catch { /* Keep the original runtime log even when the event sink fails. */ }
   }
   const displayTag = ['mall', 'shop'].includes(meta.module) ? '仓库' : tag;
   return { tag: displayTag, meta: normalized };
+}
+
+// Rebuild the text from known actions. A retry must never emit another
+// runtime action log or accept message text from a journal file.
+function restoreActivityEvent(receipt) {
+  if (!Object.hasOwn(ACTIVITY_ACTIONS, receipt.action)) return false;
+  return require('./daily-events').recordAutomationEvent(process.env.FARM_ACCOUNT_ID || '',
+    'activity', ACTIVITY_ACTIONS[receipt.action], 'info', receipt);
 }
 
 function logAutomationQuery(category, message) {
@@ -160,4 +172,4 @@ function logAutomationQuery(category, message) {
   } catch { return false; }
 }
 
-module.exports = { logActivityAction, actionFromLog, observeAutomationLog, logAutomationQuery, snapshotAutomationConfig, logAutomationConfigChanges };
+module.exports = { logActivityAction, restoreActivityEvent, actionFromLog, observeAutomationLog, logAutomationQuery, snapshotAutomationConfig, logAutomationConfigChanges };
