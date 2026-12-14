@@ -35,6 +35,17 @@ const cubChoices = computed(() => {
 const selectedCub = computed(() => cubChoices.value.find(row => row.id === draft.value.cubId))
 const rooms = computed(() => (props.state?.facilities || []).filter((row: any) =>
   row.active && row.ranch && (!selectedCub.value || row.ranch.husbandryType === selectedCub.value.type)))
+const upgradeFacilities = computed(() => (props.state?.facilities || []).filter((row: any) =>
+  row.active && [6, 7, 8].includes(row.moduleType) && Number.isInteger(row.maxLevel)))
+const upgradeFacility = computed(() => upgradeFacilities.value.find((row: any) => row.id === draft.value.upgradeFacilityId))
+const upgradeLevels = computed(() => {
+  const facility = upgradeFacility.value
+  if (!facility)
+    return []
+  const first = Math.max(2, Math.min(facility.level + 1, draft.value.upgradeTargetLevel || facility.level + 1))
+  return Array.from({ length: Math.max(0, facility.maxLevel - first + 1) }, (_, offset) => first + offset)
+})
+const upgradePending = computed(() => props.state?.upgradePending ?? props.automation?.upgradePending)
 const catalogue = computed(() => props.shops[draft.value.shopId]?.goods)
 const goods = computed(() => (catalogue.value || []).filter((row: any) => row.available && row.price))
 const selectedGood = computed(() => goods.value.find((row: any) => row.id === draft.value.goodsId))
@@ -102,6 +113,7 @@ const routineActions = [
   { key: 'sellProducts', name: '自动出售剩余可售产物' },
   { key: 'friendSteal', name: '自动偷取好友牧场产物' },
   { key: 'friendClean', name: '自动帮好友清理牧场' },
+  { key: 'friendMosquito', name: '自动在指定好友牧场放蚊子' },
 ]
 </script>
 
@@ -218,6 +230,24 @@ const routineActions = [
             <input v-model="draft[action.key]" type="checkbox"><span>{{ action.name }}</span>
           </label>
         </div>
+        <section v-if="draft.friendMosquito" class="space-y-2">
+          <div class="automation-routine-grid">
+            <label class="automation-field">
+              <span>好友 GID</span>
+              <input v-model.trim="draft.mosquitoTarget" inputmode="numeric" required pattern="[1-9][0-9]{0,18}" maxlength="19" placeholder="填写一位好友的 GID">
+            </label>
+            <label class="automation-field">
+              <span>每日上限（次）</span>
+              <input v-model.number="draft.mosquitoDailyLimit" type="number" min="1" max="3" step="1" required>
+            </label>
+          </div>
+          <p class="automation-note">
+            保存并启用后，利用帮助时段每次放一只，遵守黑名单、静默时段和游戏剩余次数。更换目标不会重置当日用量。
+          </p>
+          <p v-if="automation.mosquitoPending" class="automation-note" role="status">
+            上次放蚊子结果未确认，已暂停捣乱。再次访问原好友牧场时会核对新增的蚊子。
+          </p>
+        </section>
         <p v-if="draft.sellProducts" class="automation-note">
           收获后优先出售普通和巨大化产物，按每批未锁定库存的当前报价结算。可放养的幼崽和鸡蛋任务所需的数量会保留。
         </p>
@@ -316,6 +346,43 @@ const routineActions = [
           </div>
         </details>
       </div>
+
+      <section class="automation-card" aria-label="设施自动升级">
+        <label class="automation-control automation-card-toggle">
+          <input v-model="draft.upgradeEnabled" class="automation-switch" type="checkbox" role="switch">
+          <span>设施自动升级</span>
+        </label>
+        <div v-if="draft.upgradeEnabled" class="automation-config-grid">
+          <label class="automation-field"><span>已建设施</span>
+            <select v-model="draft.upgradeFacilityId" required @change="draft.upgradeTargetLevel = 0">
+              <option value="">选择窝、棚或牧草机</option>
+              <option v-if="draft.upgradeFacilityId && !upgradeFacility" :value="draft.upgradeFacilityId">已保存的设施（当前不可用）</option>
+              <option v-for="facility in upgradeFacilities" :key="facility.id" :value="facility.id">
+                {{ facility.name }} Lv.{{ facility.level }} · #{{ facility.id }}
+              </option>
+            </select>
+          </label>
+          <label class="automation-field"><span>目标等级</span>
+            <select v-model.number="draft.upgradeTargetLevel" required>
+              <option value="">选择目标等级</option>
+              <option v-if="!upgradeFacility && draft.upgradeTargetLevel" :value="draft.upgradeTargetLevel">Lv.{{ draft.upgradeTargetLevel }}</option>
+              <option v-for="level in upgradeLevels" :key="level" :value="level">Lv.{{ level }}</option>
+            </select>
+          </label>
+          <label class="automation-field"><span>每日升级金券上限</span>
+            <input v-model.number="draft.upgradeDailyLimit" type="number" min="1" max="1000000000" required>
+          </label>
+          <label class="automation-field"><span>金券保留量</span>
+            <input v-model.number="draft.upgradeReserve" type="number" min="0" max="1000000000" required>
+          </label>
+        </div>
+        <p v-if="draft.upgradeEnabled" class="automation-note">
+          开启牧场自动化并保存后，按实时金券报价逐级升级，到期自动完成，达到目标即停。升级额度与补栏额度分开计算。
+        </p>
+        <p v-if="upgradePending" class="automation-notice" role="status">
+          有设施升级回执待核对，程序会等待原设施的阶段变化。
+        </p>
+      </section>
 
       <p v-if="policyError" role="alert" class="automation-notice">
         {{ policyError }}
