@@ -38,7 +38,9 @@ const { randomUUID } = require('node:crypto');
 const network = require('../utils/network');
 const clock = require('../utils/utils');
 const bag = require('./bag-reader');
+const supply = require('./black-plum-supply');
 const { getDataFile } = require('../config/runtime-paths');
+const { createActivityReadCache } = require('../controllers/activity-read-cache');
 const { writeJsonFileAtomic } = require('./json-db');
 const { classifyWriteFailure } = require('./operation-error-meta');
 const day = () => Math.floor((clock.getServerTimeSec() + 28800) / 86400);
@@ -47,9 +49,15 @@ const active = () => clock.getServerTimeSec() >= QINGMEI_ACTIVITY_BEGIN_SEC
 const positive = n => Number.isSafeInteger(Number(n)) && Number(n) > 0;
 const quantity = n => Number.isSafeInteger(n) && n >= 0;
 const previews = new Map();
+const panelReads = createActivityReadCache({ ttlMs: 15000, now: () => Date.now() });
+const panelKey = 'qingmei';
+let panelSlot;
 let writing = false;
 let generation = 0;
 let nextCheck = Date.now() + 4000;
+let lastSupplyCheck = null;
+let waitingForFruit = null;
+const sowBefore = duration => QINGMEI_ACTIVITY_END_SEC - Number(duration) - 300;
 
 function policyOf(journal) {
   const saved = journal.policy;
@@ -106,10 +114,13 @@ function setQingmeiPolicy(input) {
   if ((next.plant && !old.plant && input.plant !== true) || (expands && input.useStock !== true)
       || (next.share && !old.share && input.share !== true))
     throw new Error('请单独确认播种、酿造和分享出售的授权');
+  supply.configure(journal, input, next, clock.getServerTimeSec());
   journal.policy = next;
   writeJsonFileAtomic(ctx.file, journal);
   generation++;
+  invalidatePanelRead();
   previews.clear();
+  waitingForFruit = null;
   nextCheck = Date.now() + 2000;
   return { message: input.clearLimits === true ? '已清除用量设置，本期消耗记录已保留' : '已保存本期琼酿托管设置', policy: journal.policy };
 }
@@ -117,7 +128,8 @@ function setQingmeiPolicy(input) {
 function plantingDecision() {
   if (!active() || !network.isConnected?.() || !/^[1-9]\d*$/.test(String(network.getUserState?.()?.gid))) return null;
   const ctx = session();
-  const saved = policyOf(readJournal(ctx));
+  const start = readJournal(ctx);
+  const saved = policyOf(start);
   if (!saved.plant) return null;
   const config = require('../config/gameConfig');
   const plant = config.getPlantBySeedId(QINGMEI_SEED_ITEM_ID);
@@ -127,10 +139,44 @@ function plantingDecision() {
       check(ctx);
       const policy = policyOf(readJournal(ctx));
       return policy.plant && policy.revision === saved.revision && Number(plant?.size) === 1 && positive(duration)
-        && clock.getServerTimeSec() + Number(duration) + 300 < QINGMEI_ACTIVITY_END_SEC;
+        && clock.getServerTimeSec() < sowBefore(duration);
     } catch { return false; }
   };
-  return { seed: QINGMEI_SEED_ITEM_ID, expectedPlant: Number(plant?.id), ready };
+  const plan = { seed: QINGMEI_SEED_ITEM_ID, expectedPlant: Number(plant?.id), ready };
+  if (!saved.claim || !supply.eligible(start.seedSupply, clock.getServerTimeSec())) return plan;
+  const replenish = async (fieldReady, emptyField) => {
+    const now = () => clock.getServerTimeSec();
+    if (writing || !ready() || !fieldReady()) return false;
+    const journal = readJournal(ctx);
+    if (!supply.eligible(journal.seedSupply, now()) || journal.brew
+        || (journal.claimDay === ctx.day && journal.claimedDay !== ctx.day)
+        || (journal.lastResult?.action === 'claimSeed' && Date.now() < journal.lastResult.at + 60000)) return false;
+    if (lastSupplyCheck?.gid === ctx.gid && lastSupplyCheck.socket === ctx.socket
+        && lastSupplyCheck.revision === saved.revision && lastSupplyCheck.day === ctx.day
+        && Date.now() < lastSupplyCheck.until) return false;
+    lastSupplyCheck = { gid: ctx.gid, socket: ctx.socket, day: ctx.day, revision: saved.revision, until: Date.now() + 300000 };
+    const original = JSON.stringify(journal.seedSupply);
+    writing = true;
+    try {
+      return await supply.replenish({ journal, now, emptyField,
+        ready: () => ready() && fieldReady() && JSON.stringify(readJournal(ctx).seedSupply) === original,
+        grantClaimed: async () => {
+          const daily = await readDailyGrant(ctx);
+          return expectedGrant(daily) && daily.claimed === true;
+        },
+        persist: () => {
+          // Another activity read may have reconciled the independent brewing receipt.
+          const latest = readJournal(ctx);
+          latest.seedSupply = journal.seedSupply;
+          writeJsonFileAtomic(ctx.file, latest);
+          generation++;
+          previews.clear();
+          invalidatePanelRead();
+        },
+      });
+    } finally { writing = false; }
+  };
+  return { ...plan, replenish };
 }
 
 function chooseNext(state) {
@@ -172,6 +218,53 @@ function check(ctx) {
   if (!active() || !network.isConnected() || ctx.socket !== network.getWs()
       || ctx.gid !== String(network.getUserState()?.gid) || ctx.day !== day())
     throw new Error('活动时间或账号已变化，请刷新');
+}
+
+function invalidatePanelRead() {
+  panelSlot = undefined;
+  panelReads.clear(panelKey);
+}
+
+// A stock notification is only a reason to read again. It cannot select a
+// batch, authorize a write, replace a receipt or bypass the worker's quiet gate.
+function onBagDelta(changes) {
+  if (writing || !active() || !Array.isArray(changes)) return;
+  let gain = false, touched = false;
+  for (const row of changes) {
+    const id = Number(row?.item?.id);
+    if (id !== QINGMEI_ITEM_ID && id !== QINGMEI_SEED_ITEM_ID) continue;
+    touched = true;
+    if (id === QINGMEI_ITEM_ID && positive(row?.delta)) gain = true;
+  }
+  if (touched) invalidatePanelRead();
+  if (!waitingForFruit || !gain) return;
+  const ctx = waitingForFruit;
+  waitingForFruit = null;
+  try { check(ctx); } catch { return; }
+  nextCheck = Math.min(nextCheck, Date.now() + 3000);
+}
+
+function checkPanelSlot(slot) {
+  if (panelSlot !== slot) throw new Error('活动面板已变化，请刷新');
+  try {
+    check(slot.ctx);
+    if (generation !== slot.generation || slot.closed !== (clock.getServerTimeSec() >= QINGMEI_SEED_END_SEC))
+      throw new Error('活动面板已变化，请刷新');
+  } catch (error) {
+    invalidatePanelRead();
+    throw error;
+  }
+}
+
+function panelSlotFor(ctx) {
+  const closed = clock.getServerTimeSec() >= QINGMEI_SEED_END_SEC;
+  if (!panelSlot || panelSlot.ctx.gid !== ctx.gid || panelSlot.ctx.socket !== ctx.socket
+      || panelSlot.ctx.day !== ctx.day || panelSlot.closed !== closed || panelSlot.generation !== generation
+      || (panelSlot.harvestAt && clock.getServerTimeSec() >= panelSlot.harvestAt)) {
+    invalidatePanelRead();
+    panelSlot = { ctx, closed, generation };
+  }
+  return panelSlot;
 }
 
 function readJournal(ctx) {
@@ -244,9 +337,10 @@ function expectedGrant(daily) {
     && Number(grant.item?.id) === QINGMEI_SEED_ITEM_ID && Number(grant.item.count) === QINGMEI_DAILY_SEED_COUNT;
 }
 
-async function read(ctx) {
+async function read(ctx, slot) {
   const startedAt = generation;
   const { group } = await operate(ctx, QINGMEI_BREW_ACTIVITY_ID, QINGMEI_QUERY_OPERATE_TYPE);
+  if (slot) checkPanelSlot(slot);
   if (!validNode(group, QINGMEI_BREW_ACTIVITY_ID)) return null;
   const brew = group.qingmei_brew_data;
   const currentRound = Number(brew?.current_round || 0);
@@ -264,6 +358,7 @@ async function read(ctx) {
       daily = await readDailyGrant(ctx);
     } catch { check(ctx); }
   }
+  if (slot) checkPanelSlot(slot);
   const known = expectedGrant(daily);
   let ingredients = [], balance = null, rewardBalance = null, seedBalance = null;
   try {
@@ -278,9 +373,15 @@ async function read(ctx) {
       .reduce((sum, item) => sum + BigInt(String(item.count)), 0n).toString();
     balance = ingredients.reduce((sum, item) => sum + BigInt(item.count), 0n).toString();
   } catch { ingredients = []; }
-  check(ctx);
+  if (slot) checkPanelSlot(slot);
+  else check(ctx);
   if (startedAt !== generation) throw new Error('活动记录已变化，请刷新');
   const journal = readJournal(ctx);
+  if (!writing && supply.reconcile(journal)) {
+    writeJsonFileAtomic(ctx.file, journal);
+    generation++;
+    previews.clear();
+  }
   const claimed = (known && daily.claimed === true) || journal.claimedDay === ctx.day;
   const pending = journal.brew;
   // A missing response never authorizes another write. Only a new server state releases the hold.
@@ -302,9 +403,10 @@ async function read(ctx) {
   const quote = group.qingmei_quote;
   const unconfirmedBrew = Object.hasOwn(journal, 'brew');
   const canBrew = usable && !unconfirmedBrew;
-  return {
+  const snapshot = {
     active: true, name: group.activity.title || '琼酿换万金', activityId: String(QINGMEI_BREW_ACTIVITY_ID),
     dailyActivityId: String(QINGMEI_DAILY_ACTIVITY_ID), ingredients, balance, rewardBalance, seedBalance,
+    seedSupply: supply.view(journal, clock.getServerTimeSec()),
     policy: policyOf(journal), fruitUsage: fruitUsage(journal), lastResult: journal.lastResult || null,
     currentRound, maxRounds, baseGold: String(brew?.base_gold || 0), quoteTotals,
     quote: quote ? { round: Number(quote.round), totalGold: String(quote.total_gold), doubled: quote.doubled } : null,
@@ -317,6 +419,9 @@ async function read(ctx) {
       settle: { enabled: canBrew && started && currentRound > 0 && (quoteTotals.some(positive) || positive(quote?.total_gold)) },
     },
   };
+  // This snapshot contains the reconciled journal and belongs to the new generation.
+  if (slot) slot.generation = generation;
+  return snapshot;
 }
 
 // 只读建议不进入交易凭据。施肥造成的时间变化不能使同一份酿造报价失效。
@@ -334,18 +439,47 @@ function seasonGuide(snapshot) {
   const { isAutomationOn } = require('../models/store');
   const farm = isAutomationOn('farm');
   const field = require('./farming-orchestrator').getCropProgress(Number(crop.id));
+  const serverNow = clock.getServerTimeSec();
+  const lastSowBefore = sowBefore(baseSeconds);
   return {
     baseSeconds, seedDays, fruitPerSeed, field,
-    sow: clock.getServerTimeSec() + baseSeconds + 300 < QINGMEI_ACTIVITY_END_SEC,
+    serverNow, lastSowBefore, stopSeedAt: QINGMEI_SEED_END_SEC, closeAt: QINGMEI_ACTIVITY_END_SEC + 1,
+    sow: serverNow < lastSowBefore,
     autoPlant: !!(farm && isAutomationOn('plant')), autoHarvest: !!(farm && isAutomationOn('harvest')),
     budget: { limit: policy.fruitLimit ?? standard, reserve: policy.fruitReserve ?? 0, rounds: policy.rounds ?? 3 },
   };
 }
 
-async function getQingmeiActivity() {
-  if (!active()) return null;
-  const ctx = session();
-  const snapshot = await read(ctx);
+async function getQingmeiActivity({ forPanel } = {}) {
+  if (!active()) {
+    if (forPanel) invalidatePanelRead();
+    return null;
+  }
+  let ctx;
+  try {
+    ctx = session();
+  } catch (error) {
+    if (forPanel) invalidatePanelRead();
+    throw error;
+  }
+  let snapshot;
+  if (forPanel) {
+    const slot = panelSlotFor(ctx);
+    try {
+      ({ value: snapshot } = await panelReads.read(panelKey, async () => {
+        checkPanelSlot(slot);
+        const value = await read(ctx, slot);
+        checkPanelSlot(slot);
+        return value;
+      }));
+    } catch (error) {
+      checkPanelSlot(slot);
+      throw error;
+    }
+    checkPanelSlot(slot);
+  } else {
+    snapshot = await read(ctx);
+  }
   if (!snapshot) return null;
   const stamp = randomUUID();
   if (previews.size >= 16) previews.delete(previews.keys().next().value);
@@ -379,6 +513,10 @@ async function getQingmeiActivity() {
     }
   }
   const guide = seasonGuide(snapshot);
+  if (forPanel && panelSlot && guide?.autoHarvest && positive(guide.field?.count)
+      && quantity(guide.field?.nextAt) && guide.field.nextAt > guide.serverNow) {
+    panelSlot.harvestAt = guide.field.nextAt;
+  }
   if (!auto && !snapshot.pending && policy.plant && guide && !guide.sow && !policy.brew && !policy.share
       && (!policy.claim || snapshot.dailySeed.closed)) next = '新播种已赶不上本期酿造';
   if (guide?.field?.count && next === '按需手动操作')
@@ -395,6 +533,7 @@ async function execute(action, input, patrolPermit) {
   check(ctx);
   writing = true;
   try {
+    invalidatePanelRead();
     const state = await read(ctx);
     if (!state?.actions[action].enabled || (patrolPermit && chooseNext(state) !== action)
         || preview.state !== JSON.stringify(state)
@@ -506,13 +645,17 @@ async function execute(action, input, patrolPermit) {
     const snapshot = await getQingmeiActivity().catch(() => null);
     check(ctx);
     return { message, snapshot };
-  } finally { writing = false; }
+  } finally {
+    invalidatePanelRead();
+    writing = false;
+  }
 }
 
 async function patrol(current) {
   if (Date.now() < nextCheck) return;
   nextCheck = Date.now() + 15000;
   if (writing || !current()) return;
+  waitingForFruit = null;
   if (!active()) { nextCheck = Infinity; return; }
   const ctx = session();
   const policy = policyOf(readJournal(ctx));
@@ -530,7 +673,16 @@ async function patrol(current) {
     const action = chooseNext(state);
     if (!action) {
       const onlySeed = !policy.brew && !policy.share && state.dailySeed.claimed;
-      nextCheck = later(onlySeed ? 86400 : 300);
+      let delay = onlySeed ? 86400 : 300;
+      if (policy.brew && !state.pending && state.baseGold === '0' && state.balance != null
+          && quantity(policy.fruitLimit) && quantity(policy.fruitReserve) && quantity(state.fruitUsage.used)
+          && state.fruitUsage.used < policy.fruitLimit && policy.rounds != null) {
+        waitingForFruit = ctx;
+        const next = state.guide?.field?.nextAt;
+        const remaining = next - clock.getServerTimeSec();
+        if (state.guide?.autoHarvest && quantity(next) && remaining > 0) delay = Math.min(delay, remaining + 3);
+      }
+      nextCheck = later(delay);
       return;
     }
     const result = await execute(action, {
@@ -567,6 +719,7 @@ module.exports = {
   getQingmeiActivity,
   setQingmeiPolicy,
   plantingDecision,
+  onBagDelta,
   chooseNext,
   patrol,
   nextAt: () => nextCheck,

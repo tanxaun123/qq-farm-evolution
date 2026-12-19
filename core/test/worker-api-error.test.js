@@ -33,7 +33,8 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
   await loadProto();
   const ws = { readyState: 1 }; const calls = []; const responses = [];
   const files = ['../src/utils/network', '../src/services/solar-calendar'].map(require.resolve); const old = files.map(file => [file, require.cache[file]]);
-  require.cache[files[0]] = { exports: { getWs: () => ws, isConnected: () => true, sendMsgAsync: async (_service, method) => {
+  require.cache[files[0]] = { exports: { getWs: () => ws, isConnected: () => true,
+    getUserState: () => ({ gid: '701' }), sendMsgAsync: async (_service, method) => {
     calls.push(method); assert.equal(method, 'GetSolarTermsV2');
     return { body: types.GetSolarTermsV2Reply.encode({ server_time: Math.floor(Date.now() / 1000), events: [{ id: 401, direct_claimed: true }] }).finish() };
   } } }; delete require.cache[files[1]];
@@ -491,11 +492,11 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     assert.deepEqual(warnings, ['宠物游历检查暂缓，请检查连接和操作记录']);
     assert.equal(fs.readFileSync(journal, 'utf8'), brokenJson);
     assert.deepEqual(calls, []);
-    for (const [source, code, reason] of [
+    for (const [source, code, reason, section] of [
       [brokenJson, 'FEATURE_JOURNAL_UNREADABLE', '无法读取'],
-      [JSON.stringify({ ...oldRecord, owner: 'other-private' }), 'FEATURE_JOURNAL_INVALID', '格式校验失败'],
-      [JSON.stringify({ ...oldRecord, version: 999 }), 'FEATURE_JOURNAL_INVALID', '格式校验失败'],
-      [JSON.stringify({ ...oldRecord, holds: [] }), 'FEATURE_JOURNAL_INVALID', '格式校验失败'],
+      [JSON.stringify({ ...oldRecord, owner: 'other-private' }), 'FEATURE_JOURNAL_INVALID', '格式校验失败', 'OWNER'],
+      [JSON.stringify({ ...oldRecord, version: 999 }), 'FEATURE_JOURNAL_INVALID', '格式校验失败', 'FORMAT'],
+      [JSON.stringify({ ...oldRecord, holds: [] }), 'FEATURE_JOURNAL_INVALID', '格式校验失败', 'ORDERS'],
     ]) {
       const bytes = Buffer.from(source);
       fs.writeFileSync(journal, bytes);
@@ -506,9 +507,15 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
         () => request('/diaries'),
       ]) {
         assert.deepEqual(await result(), {
-          ok: false, code, error: `游历操作记录${reason}，已暂停操作。请保留原记录并反馈版本 ${version} 和诊断码 ${code}`,
+          ok: false, code, error: require('../src/services/operation-error-meta')
+            .travelPanelError(section ? code + '/' + section : code).message,
         });
         assert.equal(status, 503);
+        const detail = require('../src/services/operation-error-meta').travelPanelError(lastWorkerResponse.errorMeta.travelCode);
+        assert.ok(detail.message.includes(reason));
+        assert.ok(detail.message.includes(version));
+        assert.ok(detail.message.includes(section ? code + '/' + section : code));
+        assert.doesNotMatch(detail.message, /other-private|fixture|\.json/);
       }
       assert.throws(() => travel.tick(() => true), { code });
       assert.deepEqual(fs.readFileSync(journal), bytes);

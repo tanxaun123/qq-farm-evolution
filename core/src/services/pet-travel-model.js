@@ -148,11 +148,22 @@ function snapshot(data, now, guard) {
   const stops = (arrival.length ? arrival.map(city => ({ city, end })) : data.settlement?.stops || []).map(row => ({
     id: Number(row.city), name: cities[row.city] || '旅途驿站', end: time(row.end),
   })).filter(row => isInt(row.id, 1));
-  const hasSettlement = arrival.length > 0 || !!data.pending?.rewards?.length || !!data.pending?.events?.length;
-  const serial = String(data.serial || '0');
-  const settled = !hasSettlement && (!!data.settlement?.marker?.length || serial === '0');
-  const onRoad = end > now || (!!traveling && !end && !hasSettlement);
-  const awaiting = trip.roster.some(d => Number(d.state) === 3) && serial !== '0' && start > 0;
+  const serial = quantity(data.serial) || '0';
+  const activeTrip = serial !== '0';
+  // Solo returns can have just the packed value 03 in settlement field 3.
+  // Other diary red dots are not arrival evidence. Some older replies carry
+  // explicit cities or rewards without sending a serial.
+  const diary = data.settlement?.diaries;
+  const eventOnly = data.pending?.events?.length || (diary?.length === 1 && diary[0] === 3);
+  // The atlas can retain markers from a previous trip while the server
+  // already supplies the new trip's itemized payout, even with both clocks
+  // omitted. Only a positive item is stronger evidence than those flags.
+  const pendingRewards = items((data.pending?.rewards || []).flatMap(group => group.items?.map(row => row.item) || []));
+  const contents = arrival.length > 0 || pendingRewards.length > 0;
+  const settled = !pendingRewards.length && (!!data.settlement?.marker?.length || (!activeTrip && (!contents || data.serial != null)));
+  const onRoad = !!traveling || end > now || (activeTrip && end > 0 && end <= start);
+  const hasSettlement = !settled && !preparing && !onRoad && (contents || (activeTrip && !!eventOnly));
+  const awaiting = trip.roster.some(d => Number(d.state) === 3) && activeTrip && start > 0;
   const settlement = !onRoad && !preparing && !settled && (hasSettlement || awaiting || stops.length > 0);
   const dogs = trip.owned.filter(d => isInt(Number(d.dog), 1)).map(d => {
     const id = Number(d.dog);
@@ -174,7 +185,7 @@ function snapshot(data, now, guard) {
     dog: dogName(Number(row.dog)),
     ready: /^[1-9]\d{0,18}$/.test(String(row.uid)), created: time(row.created), rewards: items(row.rewards),
   }));
-  const stage = preparing ? 'preparing' : onRoad ? 'traveling' : settlement ? 'settle' : traveling || (!settled && start > 0) ? 'returning' : 'home';
+  const stage = preparing ? 'preparing' : onRoad ? 'traveling' : settlement ? 'settle' : !settled && start > 0 ? 'returning' : 'home';
   const partners = (data.companions || []).flatMap(row => {
     const id = quantity(row.gid ?? row.uid);
     return id && id !== '0' ? [fingerprint(id)] : [];
@@ -187,7 +198,7 @@ function snapshot(data, now, guard) {
     },
     hasSettlement, starter: data.starter?.pending === true,
     starterItems: items(data.starter?.items),
-    pendingRewards: items((data.pending?.rewards || []).flatMap(group => group.items?.map(row => row.item) || [])),
+    pendingRewards,
     now, stage, start, end, preparedAt: preparing ? time(trip.returning) : 0, travelingId, travelingName: travelingId ? dogName(travelingId) : '',
     level: Number(data.progress?.level || 0), exp: String(data.progress?.exp ?? '0'),
     guardKnown: guard != null, dogs, foods: provisions, toys: toys.map(([id, name]) => ({ id, name, count: stock(id) })),

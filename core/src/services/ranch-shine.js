@@ -40,6 +40,7 @@ const breeds = [
   ['60002', '67002', '鸭', 1080], ['60003', '67003', '鹅', 2712],
   ['60004', '67004', '兔子', 4068], ['60005', '67005', '火鸡', 5640],
 ].map(([animalId, itemId, name, tickets]) => ({ animalId, itemId, name, tickets }));
+const cubImage = breed => breed ? require('../config/gameConfig').getItemImageById(breed.itemId) : '';
 const byCub = id => breeds.find(row => row.itemId === String(id));
 const effects = ['', '金券收益', '牧场经验', '生长提速', '产物数量', '变异概率'];
 const colors = ['', '黄金', '紫晶', '蓝晶', '白晶', '黑晶'];
@@ -93,11 +94,15 @@ function exhibit(data) {
       && row.box.items.length === 1 && row.box.items[0].detail.animals.length === 1
       && effects[color?.id] && integer(color.score) && integer(color.tier));
     entries.push({ uid: uid(row.uid) ? String(row.uid) : '', itemId: String(row.item), slot: row.slot, name: breed ? '闪耀' + breed.name : '闪耀动物',
-      animalId: breed?.animalId || '', placedAt: placedTime(row),
+      animalId: breed?.animalId || '', image: cubImage(breed), placedAt: placedTime(row),
       colorName: colors[color?.id] || '', tierName: tiers[color?.tier] || '',
       effect: effects[color?.id] || '', color: color?.id || 0, score: color?.score || 0, tier: color?.tier || 0, known });
   }
-  return { entries, available: entries.filter(row => !row.slot && row.known), used: slots.size, limit: 3,
+  // The panel and automation must select from the same ordered set, without
+  // moving occupied slots or reordering the inventory as shown to the user.
+  const available = entries.filter(row => !row.slot && row.known)
+    .sort((a, b) => b.score - a.score || b.tier - a.tier || a.uid.localeCompare(b.uid));
+  return { entries, available, used: slots.size, limit: 3,
     effects: panel.effects.filter(row => effects[row.color] && row.count > 0)
       .map(row => ({ name: effects[row.color], value: row.value, count: row.count })) };
 }
@@ -131,7 +136,7 @@ function summarize(raw, level, now, balance) {
       missing.push({ name: source === '1008' ? '松果' : '点券', count: Number(BigInt(price) - materials) });
     if (source && tickets < BigInt(row.tickets))
       missing.push({ name: '金券', count: Number(BigInt(row.tickets) - tickets) });
-    return { ...row, source, price: source ? price : null, missing, affordable: !!source && !missing.length };
+    return { ...row, image: cubImage(row), source, price: source ? price : null, missing, affordable: !!source && !missing.length };
   });
   return { unlocked: true, remaining, display, animals, gifts: balance(raw.bag, '300001', now).available };
 }
@@ -282,6 +287,28 @@ function openSlots(ranch) {
   return Math.max(0, ranch.capacity - ranch.count - ready.size);
 }
 
+function stockStage(state, breed) {
+  if (state.animals.some(row => row.animalId === breed.animalId
+    && (row.shineCubId === breed.itemId || row.mutation?.mutation_type === 2))) return 'raising';
+  return state.cubs.some(row => row.id === breed.itemId && BigInt(row.count) > 0n) ? 'cub' : 'missing';
+}
+
+// A cub, an animal and a decoration are successive stages of the same goal.
+// Locked cubs count as owned, but the placement step must never use them.
+function collection(state) {
+  const display = state.shine?.display;
+  if (!display || display.entries.some(row => !row.known)
+    || state.facilities.some(f => (f.active && f.moduleType === 6 && !f.ranch)
+      || (f.ranch && f.ranch.animals?.length !== f.ranch.count))) return null;
+  const rows = breeds.map(breed => {
+    const pieces = display.entries.filter(row => row.animalId === breed.animalId);
+    const status = pieces.some(row => row.slot) ? 'placed' : pieces.length ? 'stored'
+      : stockStage(state, breed);
+    return { animalId: breed.animalId, name: breed.name, status };
+  });
+  return { rows, count: rows.filter(row => row.status !== 'missing').length };
+}
+
 // Recompute from the live wallet and the same per-day reservations used at dispatch.
 function inspect(policy, state, action, usage = {}) {
   const selected = input => ({ selected: { action, input } });
@@ -301,24 +328,28 @@ function inspect(policy, state, action, usage = {}) {
   if (action === 'displayShine') {
     const display = data.display;
     if (!display || display.used >= display.limit) return { reason: 'shine_slots' };
-    const best = display.available.filter(x => !policy.shineColor || x.color === policy.shineColor)
-      .sort((a, b) => b.score - a.score || b.tier - a.tier || a.uid.localeCompare(b.uid))[0];
+    const best = display.available.find(x => !policy.shineColor || x.color === policy.shineColor);
     return best ? selected({ uid: best.uid }) : { reason: 'shine_no_decor' };
   }
   if (!data.remaining || data.remaining.resetAt <= state.serverTime + 2500) return { reason: 'shine_refresh' };
   if (!data.remaining.pine && (!data.remaining.coupons || !policy.shineCouponLimit)) return { reason: 'shine_quota' };
+  const collect = policy.shineCollectSet === true;
+  const progress = collect ? collection(state) : null;
+  if (collect && !progress) return { reason: 'shine_collection_unavailable' };
+  if (progress && progress.count === progress.rows.length) return { reason: 'shine_complete' };
   const wallet = id => state.currencies.find(x => x.id === id)?.available;
   const canSpend = (id, amount, limit, reserve) => wallet(id) !== undefined && BigInt(wallet(id)) >= BigInt(amount) + BigInt(reserve)
     && BigInt(usage['research:' + id] || 0) + BigInt(amount) <= BigInt(limit);
   const rows = data.animals.filter(x => x.affordable && (!policy.shineAnimal || x.animalId === policy.shineAnimal)
+    && (!progress || progress.rows.some(row => row.animalId === x.animalId && row.status === 'missing'))
     && canSpend('1007', x.tickets, policy.shineTicketLimit, policy.shineTicketReserve)
     && (x.source === '1008' ? canSpend(x.source, x.price, policy.shinePineLimit, policy.shinePineReserve)
       : x.source === '1002' && canSpend(x.source, x.price, policy.shineCouponLimit, 0)));
   // Fill gaps first, then favour the least expensive eligible breed.
-  const owned = row => state.cubs.some(c => c.id === row.itemId && BigInt(c.count) > 0n)
-    || state.animals.some(a => a.animalId === row.animalId && (a.shineCubId || a.mutation?.mutation_type === 2));
+  const owned = row => stockStage(state, row) !== 'missing';
   const pick = rows.sort((a, b) => Number(owned(a)) - Number(owned(b)) || a.tickets - b.tickets)[0];
-  return pick ? selected({ animalId: pick.animalId, source: pick.source, allowCoupons: pick.source === '1002' })
+  return pick ? selected({ animalId: pick.animalId, source: pick.source, allowCoupons: pick.source === '1002',
+    ...(collect && { collectSet: true }) })
     : { reason: 'shine_budget' };
 }
 
@@ -338,4 +369,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, active, byCub, breeds, summarize, prepare, verify, inspect, allows, refusal, observePlacements, markCub, openSlots };
+module.exports = { SCHEMA, ROUTES, active, byCub, breeds, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, openSlots };
