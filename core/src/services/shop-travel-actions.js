@@ -13,6 +13,7 @@ const { isFeatureJournalReadError } = require('./operation-error-meta');
 function delayFor(kind, result) {
   if (!result) return Infinity;
   if (result.retryEvents) return 60_000;
+  if (result.travel?.guardDispatch && !result.travel.guardChanging) return 5000;
   if (result.attempted && !result.failed && !result.travel?.reviews?.length) return 5000;
   if (result.attempted || result.changed || result.travel?.pendingTrip
     || result.shop?.slots?.some(slot => slot.outcome === 'reserved')) return 30_000;
@@ -26,7 +27,8 @@ function delayFor(kind, result) {
   const due = travel.progress?.nextRewardAt;
   const rewardDelay = (result.policy.autoRewards || result.policy.smart) && Number.isSafeInteger(due)
     ? Math.max(5000, (due - travel.now) * 1000) : Infinity;
-  if (result.policy.autoRewards && !active(result.policy) && !result.policy.smart && !result.policy.autoClaim && !result.policy.autoDepart)
+  if (result.policy.autoRewards && !active(result.policy) && !result.policy.smart
+    && !result.policy.autoClaim && !result.policy.autoDepart && !result.policy.rotateGuard)
     return travel.progress?.bookReady || travel.progress?.passReady ? 5000 : Math.min(1800000, rewardDelay);
   if (travel.invitationWait && !['initial', 'letter', 'settle', 'pass', 'album', 'guard'].includes(travel.plan?.action)) {
     const check = Math.min(travel.invitationWait.next, travel.invitationWait.until, travel.checkAt || Infinity);
@@ -85,8 +87,13 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
     check();
     const { result, at } = snapshot.value;
     if (!snapshot.upstreamCached || !result.travel) return result;
-    const clock = result.travel.now + Math.max(0, Math.floor((now() - at) / 1000));
+    const elapsed = Math.max(0, Math.floor((now() - at) / 1000));
+    const clock = result.travel.now + elapsed;
     const trip = { ...result.travel, now: clock };
+    // A cached panel advances the reference time. Age an active sentry's
+    // remaining protection by the same amount, without mutating the snapshot.
+    if (trip.guard?.known && trip.guard.current > 0 && Number.isSafeInteger(trip.guard.seconds))
+      trip.guard = { ...trip.guard, seconds: Math.max(0, trip.guard.seconds - elapsed) };
     const season = trip.progress?.pass;
     if (season?.ends && clock >= season.ends - 30) {
       trip.progress = { ...trip.progress, passReady: 0, pass: { ...season, status: clock >= season.ends ? 'ended' : 'ending' } };

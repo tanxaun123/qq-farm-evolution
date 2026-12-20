@@ -18,7 +18,7 @@ message OrnamentAnimal { int64 product = 1; int64 breed = 2; OrnamentGlow glow =
 message OrnamentDetail { repeated OrnamentAnimal animals = 2; }
 message OrnamentProduct { int64 id = 1; int64 uid = 6; OrnamentDetail detail = 11; }
 message OrnamentBox { repeated OrnamentProduct items = 1; }
-message Ornament { int32 slot = 3; int64 uid = 4; int64 item = 5; int64 placed_at_ms = 6; OrnamentBox box = 10; }
+message Ornament { int32 slot = 3; int64 uid = 4; int64 item = 5; int64 placed_at_ms = 6; bytes production = 8; OrnamentBox box = 10; }
 message OrnamentEffect { int32 color = 1; int32 count = 3; int32 value = 7; }
 message Exhibit { int32 kind = 1; repeated Ornament pieces = 2; repeated OrnamentEffect effects = 3; }
 message ExhibitQuery { int32 kind = 2; }
@@ -51,6 +51,46 @@ const integer = n => Number.isSafeInteger(n) && n >= 0;
 // the server-side building activation, even when a full quota was returned.
 const active = level => Number.isInteger(level) && level >= 26;
 
+// Type 102 records historical colors per product, even after an animal has
+// left the display. It never establishes current ownership or gift production.
+function album(book, animals, itemDto, fail) {
+  if (book === null) return { unlocked: false };
+  if (book?.type !== 102 || !Array.isArray(book.list)
+    || ![book.total_progress, book.current_level, book.next_level_progress].every(integer))
+    fail('RANCH_RESPONSE_MISMATCH', '当前牧场未返回闪耀图鉴');
+  const byProduct = new Map(animals.map(row => [row.product_item?.id, row]));
+  const seen = new Set();
+  const entries = [];
+  for (const row of book.list) {
+    if (!row?.shine) continue;
+    const id = row.fruit_id;
+    if (!integer(id) || !id || seen.has(id) || !Array.isArray(row.shine.colors))
+      fail('RANCH_RESPONSE_MISMATCH', '闪耀图鉴条目无法对应');
+    seen.add(id);
+    const found = new Map();
+    for (const cell of row.shine.colors) {
+      if (!colors[cell?.color] || found.has(cell.color) || ![cell.count, cell.score, cell.tier].every(integer))
+        fail('RANCH_RESPONSE_MISMATCH', '闪耀图鉴的颜色或数量异常');
+      found.set(cell.color, cell);
+    }
+    const animal = byProduct.get(id);
+    const breed = breeds.find(species => species.animalId === String(animal?.id));
+    const item = itemDto({ id: String(id), count: '1' });
+    const shades = colors.slice(1).map((name, index) => {
+      const color = index + 1;
+      const cell = found.get(color);
+      return { color, name, count: cell?.count || 0, score: cell?.score || 0, tier: tiers[cell?.tier] || '' };
+    });
+    const collected = shades.filter(shade => shade.count > 0).length;
+    if (row.shine.collected_colors && row.shine.collected_colors !== collected)
+      fail('RANCH_RESPONSE_MISMATCH', '闪耀图鉴的颜色数与明细不符');
+    entries.push({ id: String(id), name: animal?.name || item.name, image: cubImage(breed) || item.image || '',
+      shades, collected });
+  }
+  return { unlocked: true, level: book.current_level, points: book.total_progress, next: book.next_level_progress,
+    canClaim: book.has_claimable_reward === true, entries };
+}
+
 function building(raw) {
   const labs = raw?.cells?.facilities?.filter(f => f.module_type === 10 && String(f.facility_id) === '8001001');
   const row = labs?.length === 1 && labs[0];
@@ -74,37 +114,169 @@ function placedTime(row) {
   return ms >= Date.UTC(2026, 11, 17, 16) && ms < Date.UTC(2100, 0, 1) ? ms : null;
 }
 
-function exhibit(data) {
+// Production belongs to one placed ornament. It is neither an inventory
+// balance nor a receipt. An unfamiliar timer must not hide the decoration.
+function displayProduction(row, now) {
+  const start = placedTime(row);
+  const bytes = row.production;
+  if (!start || !integer(now) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 64) return null;
+  try {
+    const reader = require('protobufjs/minimal').Reader.create(bytes);
+    const values = new Map();
+    while (reader.pos < reader.len) {
+      const tag = reader.uint32();
+      if (![8, 16, 24, 32].includes(tag) || values.has(tag)) return null;
+      const value = Number(reader.uint64().toString());
+      if (!integer(value)) return null;
+      values.set(tag, value);
+    }
+    const count = values.get(8) ?? 0;
+    const bound = values.get(16);
+    const stamp = values.get(24);
+    const interval = values.get(32);
+    if (!integer(bound) || bound < 2 || bound > 24 || count > bound || ![14400, 14400000].includes(interval))
+      return null;
+    const intervalMs = 14400000;
+    if (!stamp) return count === bound ? { count, nextAt: null, intervalMs } : null;
+    const nextAt = stamp < 1e11 ? stamp * 1000 : stamp;
+    if (!integer(nextAt) || start > now + 60000 || nextAt <= start || nextAt > now + intervalMs + 60000
+      || nextAt < now - 60000) return null;
+    return { count, nextAt, intervalMs };
+  } catch {
+    return null;
+  }
+}
+
+const adultIds = new Map(require('../gameConfig/RanchManual.json').animals
+  .map(row => [String(row.id), String(row.product_item?.id)]));
+
+function ornament(row, now) {
+  const animal = row.box?.items?.[0]?.detail?.animals?.[0];
+  const color = animal?.glow?.color;
+  const cub = byCub(animal?.cub);
+  const species = breeds.find(b => b.animalId === String(animal?.breed));
+  const breed = cub || species;
+  const product = row.box?.items?.[0];
+  const known = !!(breed && adultIds.get(breed.animalId) === String(row.item)
+    && (!uid(product?.id) || String(product.id) === String(row.item))
+    && (!uid(animal.cub) || breed === cub) && (!uid(animal.breed) || breed === species)
+    && row.box.items.length === 1 && row.box.items[0].detail.animals.length === 1
+    && effects[color?.id] && integer(color.score) && integer(color.tier));
+  const production = known && displayProduction(row, now);
+  return { ...(production && { production }), uid: uid(row.uid) ? String(row.uid) : '', itemId: String(row.item), slot: row.slot, name: breed ? '闪耀' + breed.name : '闪耀动物',
+    animalId: breed?.animalId || '', image: cubImage(breed), placedAt: placedTime(row),
+    colorName: colors[color?.id] || '', tierName: tiers[color?.tier] || '',
+    effect: effects[color?.id] || '', color: color?.id || 0, score: color?.score || 0, tier: color?.tier || 0, known };
+}
+
+function exhibit(data, now) {
   // The request selects the decor tab (1), which serves the shine panel (3).
-  const panels = data?.exhibits?.filter(x => x.kind === 3);
+  const panels = data?.exhibits?.filter(x => x?.kind === 3);
   if (panels?.length !== 1) return null;
   const panel = panels[0];
   const entries = [], seen = new Set(), slots = new Set();
+  if (!Array.isArray(panel.pieces)) return null;
   for (const row of panel.pieces) {
+    if (!row) return null;
     if ((!row.slot && !uid(row.uid)) || (uid(row.uid) && seen.has(String(row.uid))) || !integer(row.slot)
       || row.slot > 3 || (row.slot && slots.has(row.slot))) return null;
     if (uid(row.uid)) seen.add(String(row.uid));
     if (row.slot) slots.add(row.slot);
-    const animal = row.box?.items?.[0]?.detail?.animals?.[0];
-    const color = animal?.glow?.color;
-    const cub = byCub(animal?.cub);
-    const species = breeds.find(b => b.animalId === String(animal?.breed));
-    const breed = cub || species;
-    const known = !!(breed && uid(row.item) && !(cub && species && cub !== species)
-      && row.box.items.length === 1 && row.box.items[0].detail.animals.length === 1
-      && effects[color?.id] && integer(color.score) && integer(color.tier));
-    entries.push({ uid: uid(row.uid) ? String(row.uid) : '', itemId: String(row.item), slot: row.slot, name: breed ? '闪耀' + breed.name : '闪耀动物',
-      animalId: breed?.animalId || '', image: cubImage(breed), placedAt: placedTime(row),
-      colorName: colors[color?.id] || '', tierName: tiers[color?.tier] || '',
-      effect: effects[color?.id] || '', color: color?.id || 0, score: color?.score || 0, tier: color?.tier || 0, known });
+    const nested = row.box?.items?.[0]?.uid;
+    if (uid(nested) && uid(row.uid) && String(row.uid) !== String(nested)) return null;
+    entries.push(ornament(row, now));
   }
   // The panel and automation must select from the same ordered set, without
   // moving occupied slots or reordering the inventory as shown to the user.
   const available = entries.filter(row => !row.slot && row.known)
     .sort((a, b) => b.score - a.score || b.tier - a.tier || a.uid.localeCompare(b.uid));
   return { entries, available, used: slots.size, limit: 3,
-    effects: panel.effects.filter(row => effects[row.color] && row.count > 0)
+    effects: (panel.effects || []).filter(row => effects[row?.color] && row.count > 0)
       .map(row => ({ name: effects[row.color], value: row.value, count: row.count })) };
+}
+
+// The scene also carries its own copy of the display. Decode that optional
+// field separately so an unknown decoration cannot break normal ranch reads.
+function sceneDisplay(initial, codec) {
+  if (!(initial instanceof Uint8Array) || initial.length > 512000) return null;
+  try {
+    const reader = require('protobufjs/minimal').Reader.create(initial);
+    let block;
+    while (reader.pos < reader.len) {
+      const tag = reader.uint32();
+      if ((tag >>> 3) !== 5) reader.skipType(tag & 7);
+      else {
+        if (block || (tag & 7) !== 2) return null;
+        block = reader.bytes();
+      }
+    }
+    const panel = block?.length && codec.decode('Exhibit', block);
+    return panel?.kind === 3 ? panel : null;
+  } catch {
+    return null;
+  }
+}
+
+// The shine marker can also appear on eggs. Only a matching adult product
+// with its own colour, species and cub can contribute a stored animal.
+function fromInventory(item) {
+  const product = item?.item_detail?.ranch_product;
+  const breed = byCub(product?.shine_item);
+  if (!breed || breed.animalId !== String(product.src_animal_id) || product.glow?.active !== 2
+    || adultIds.get(breed.animalId) !== String(item.id) || !uid(item.count)) return null;
+  const animal = { breed: breed.animalId, cub: breed.itemId, glow: product.glow };
+  return { slot: 0, uid: item.uid, item: item.id,
+    box: { items: [{ id: item.id, detail: { animals: [animal] } }] } };
+}
+
+// Use the full, current panel for all writes. A scene, inventory or partial
+// list can prove ownership but cannot prove a slot is free or a species missing.
+function readableDisplay(raw, now) {
+  const live = exhibit(raw.exhibit, now);
+  const entries = [];
+  const byInstance = new Map(), placed = new Map(), stored = new Map();
+  let complete = !!live;
+  function include(row, primary) {
+    if (!row || !integer(row.slot) || row.slot > 3) return;
+    const nested = row.box?.items?.[0];
+    const id = uid(row.uid) ? String(row.uid) : uid(nested?.uid) ? String(nested.uid) : '';
+    const entry = ornament({ ...row, uid: id }, now);
+    if (!entry.known) {
+      if (primary) complete = false;
+      return;
+    }
+    // A stack without either UID can establish the animal's presence, never
+    // its quantity. Prefer the identified copy when the same bag supplies it.
+    const traits = [entry.itemId, entry.score, entry.tier, entry.color].join(':');
+    const alike = !row.slot && stored.get(traits);
+    const prior = (row.slot && placed.get(row.slot)) || (id && byInstance.get(id))
+      || (alike && (!id || !alike.uid) && alike);
+    if (prior) {
+      if (!id && !row.slot) complete = false;
+      if (id && !prior.uid && !row.slot) {
+        prior.uid = id;
+        byInstance.set(id, prior);
+      }
+      if (prior.itemId !== entry.itemId || prior.score !== entry.score || prior.tier !== entry.tier
+        || prior.color !== entry.color || prior.slot !== entry.slot || (id && prior.uid && id !== prior.uid))
+        complete = false;
+      return;
+    }
+    if (!entry.slot) stored.set(traits, entry);
+    if (!primary) complete = false;
+    if (id) byInstance.set(id, entry);
+    if (entry.slot) placed.set(entry.slot, entry);
+    entries.push(entry);
+  }
+  const panels = raw.exhibit?.exhibits || [];
+  for (const panel of panels) {
+    for (const row of panel?.pieces || []) include(row, panel.kind === 3);
+  }
+  for (const row of raw.sceneExhibit?.pieces || []) include(row, false);
+  for (const item of raw.bag?.physical_items || []) include(fromInventory(item), false);
+  if (complete) return live;
+  if (!entries.length) return null;
+  return { entries, available: [], used: placed.size, limit: 3, effects: [], readOnly: true };
 }
 
 function siteStatus(raw, lab, now) {
@@ -124,7 +296,7 @@ function summarize(raw, level, now, balance) {
   if (lab?.state !== 1) return { unlocked: false,
     activation: lab?.state === 3 ? String(lab.instance_id) : null, eligible: true, site: siteStatus(raw, lab, now) };
   const remaining = raw.lab?.quotas?.length === 1 ? quota(raw.lab.quotas[0], now) : null;
-  const display = exhibit(raw.exhibit);
+  const display = readableDisplay(raw, now);
   const funds = id => BigInt(balance(raw.bag, id, now).available);
   const source = remaining?.pine ? '1008' : remaining?.coupons && remaining.couponPrice ? '1002' : null;
   const price = source === '1008' ? 1000 : remaining?.couponPrice;
@@ -142,16 +314,29 @@ function summarize(raw, level, now, balance) {
 }
 
 // 来源只由放养回执和实扣库存共同确认。服务端的变异类型保持原值。
-function markCub(animal, sources) {
-  if (!Array.isArray(sources) || ![0, 2].includes(animal.mutation?.mutation_type)) return;
-  const source = sources.find(row => row.id === animal.id && row.ranchId === animal.ranchId
+// The current coop identifies the cub even while the mutation type is zero.
+// Missing field: keep the legacy evidence path. A contradictory identity
+// must not be replaced by a previous occupant or counted as a missing breed.
+function sceneCub(detail) {
+  const id = String(detail?.shine_cub_item_id ?? 0);
+  if (id === '0') return;
+  const breed = byCub(id);
+  return breed && breed.animalId === String(detail.animal_id)
+    && [0, 2].includes(detail.mutation?.mutation_type ?? 0) ? breed : null;
+}
+function markCub(animal, sources, detail) {
+  const current = sceneCub(detail);
+  if (current === null) animal.shineConflict = true;
+  if (animal.shineConflict || ![0, 2].includes(animal.mutation?.mutation_type ?? 0)) return;
+  const source = Array.isArray(sources) && sources.find(row => row.id === animal.id && row.ranchId === animal.ranchId
     && row.animalId === animal.animalId && row.slot === animal.slot
     && (!animal.growReadyAtMs || !row.growReadyAtMs || row.growReadyAtMs === animal.growReadyAtMs));
-  const breed = byCub(source?.itemId);
+  const breed = current || byCub(source?.itemId);
   if (breed && breed.animalId === animal.animalId) {
     animal.shineCubId = breed.itemId;
+    if (current) animal.shineFromScene = true;
     animal.name = '闪耀' + breed.name;
-    return source;
+    if (source && source.itemId === breed.itemId) return source;
   }
 }
 function observePlacements(data, snapshot, owner, placement) {
@@ -219,7 +404,7 @@ function prepare(plan, input, state, itemDto, fail) {
     plan.shineTerms = { remaining: data.remaining, source: row.source };
   } else {
     const panel = data.display;
-    const target = panel?.available.find(row => row.uid === input.uid);
+    const target = !panel?.readOnly && panel?.available.find(row => row.uid === input.uid);
     if (!target || panel.used >= panel.limit) fail('RANCH_STATE_CHANGED', '此装扮不可用或展示位已满');
     plan.label = '放置' + target.name + ' · ' + target.effect;
     plan.payload = { uid: target.uid, kind: 1 };
@@ -297,7 +482,8 @@ function stockStage(state, breed) {
 // Locked cubs count as owned, but the placement step must never use them.
 function collection(state) {
   const display = state.shine?.display;
-  if (!display || display.entries.some(row => !row.known)
+  if (!display || display.readOnly || display.entries.some(row => !row.known)
+    || state.animals.some(row => row.shineConflict)
     || state.facilities.some(f => (f.active && f.moduleType === 6 && !f.ranch)
       || (f.ranch && f.ranch.animals?.length !== f.ranch.count))) return null;
   const rows = breeds.map(breed => {
@@ -327,6 +513,7 @@ function inspect(policy, state, action, usage = {}) {
   if (!data?.unlocked || action === 'activateLab') return { reason: 'shine_locked' };
   if (action === 'displayShine') {
     const display = data.display;
+    if (display?.readOnly) return { reason: 'shine_collection_unavailable' };
     if (!display || display.used >= display.limit) return { reason: 'shine_slots' };
     const best = display.available.find(x => !policy.shineColor || x.color === policy.shineColor);
     return best ? selected({ uid: best.uid }) : { reason: 'shine_no_decor' };
@@ -369,4 +556,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, active, byCub, breeds, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, openSlots };
+module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, sceneCub, openSlots };

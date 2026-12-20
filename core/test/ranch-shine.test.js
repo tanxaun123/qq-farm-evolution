@@ -25,8 +25,18 @@ function setup() {
   const network = {
     getWs: () => socket, isConnected: () => true, getUserState: () => ({ gid: 42 }),
     getRanchSceneState: () => ({}),
-    withRanchScene: fn => fn({ assertCurrent() {} }),
+    withRanchScene: async (fn, limits) => {
+      let calls = 1;
+      const previous = f.sceneCall;
+      f.sceneCall = () => { calls++; };
+      try { return await fn({ assertCurrent() {} }); }
+      finally {
+        f.sceneCall = previous;
+        (f.sceneCosts ||= []).push({ used: calls + 2, allowed: limits.maxCalls });
+      }
+    },
     async sendMsgAsync(service, method, body) {
+      f.sceneCall?.();
       const route = Object.values(codec.ROUTES).find(r => r.method === method && r.service === service);
       const input = codec.decode(route.request, body);
       if (route.writing) f.writes.push({ method, input });
@@ -45,8 +55,29 @@ function setup() {
         f.closed = false;
         result = { facility: { instance_id: '20', facility_id: 8001001, module_type: 10, state: 1 } };
       }
+      else if (method === 'GetIllustratedListV2') {
+        (f.bookRequests ||= []).push(input);
+        result = f.book;
+      }
+      else if (method === 'GetIllustratedLevelListV2') {
+        assert.equal(input.type, 102);
+        f.readLevels = (f.readLevels || 0) + 1;
+        result = f.levels || {};
+      }
+      else if (method === 'ClaimAllRewardsV2') {
+        assert.equal(input.type, 102);
+        const awards = f.levels.level_list.filter(row => row.can_claim && !row.claimed);
+        result = { total_rewards: awards.flatMap(row => row.rewards), claimed_level_ids: awards.map(row => row.level),
+          current_level: f.book.current_level };
+        if (!f.stillOpen) {
+          for (const row of awards) Object.assign(row, { can_claim: false, claimed: true });
+          f.book.has_claimable_reward = false;
+        }
+        if (f.alter) f.alter(result);
+      }
       else if (method === 'GetLabInfo') result = { quotas: [quota()] };
       else if (method === 'GetRanchDecorPanel') {
+        if (f.malformedDecor) return { body: Buffer.from([10, 128]) };
         const panel = display();
         result = { exhibits: [f.decor ? f.decor(panel) : panel] };
       }
@@ -59,7 +90,7 @@ function setup() {
         result = { quota: quota(), obtained: [{ id: String(id), count: '1' }] };
       } else if (method === 'PlaceAnimal') {
         f.bag[67002]--;
-        f.animals.push({ ranch_inst_id: '11', animal_inst_id: 7, animal_id: '60002', slot_index: 1, stage: f.baby ? 1 : 2, grow_ready_at_ms: String(f.clock + 7200000), mutation: { mutation_type: f.type ?? 2 } });
+        f.animals.push({ ranch_inst_id: '11', animal_inst_id: 7, animal_id: '60002', slot_index: 1, stage: f.baby ? 1 : 2, grow_ready_at_ms: String(f.clock + 7200000), ...(f.placedDetail || { mutation: { mutation_type: f.type ?? 2 } }) });
         result = { op_results: [{ kind: 1, target_id: '7', facility_inst_id: '11' }] };
       } else if (method === 'PlaceDecor') {
         f.slot = 1;
@@ -483,4 +514,391 @@ test('手动和原有连续培育不依赖装扮接口，显式指定鸭仍可�
   assert.equal(f.writes.length, 2);
   assert.equal(queries, 0);
   assert.ok(f.writes.every(x => x.input.animal_id === '60002'));
+});
+
+test('装扮按独立展示位读取四小时计数，背包、下一次产出和发放凭据互不代替', () => {
+  const { Writer } = require('protobufjs/minimal');
+  const shine = require('../src/services/ranch-shine');
+  const fourHours = 4 * 3600 * 1000;
+  function timer(count, bound = 4, at = now + 16000, step = 14400, tail) {
+    const w = Writer.create();
+    if (count) w.uint32(8).uint64(count);
+    w.uint32(16).uint64(bound);
+    if (at) w.uint32(24).uint64(at);
+    w.uint32(32).uint64(step);
+    if (tail) w.uint32(tail).uint64(1);
+    return w.finish();
+  }
+  function piece(slot, production) {
+    return { slot, uid: slot ? '0' : uid, item: '2060002', production, placed_at_ms: String((now - fourHours + 16000) / 1000),
+      box: { items: [{ id: '2060002', detail: {
+        animals: [{ breed: '60002', cub: '67002', glow: { color: { id: 2, score: 80, tier: 2 } } }],
+      } }] } };
+  }
+  function summary(at, ...pieces) {
+    const wire = codec.encode('ExhibitReply', { exhibits: [{ kind: 3, pieces }] });
+    const exhibit = codec.decode('ExhibitReply', wire);
+    return shine.summarize({ exhibit, cells: { facilities: [{ instance_id: '11', module_type: 10,
+      facility_id: '8001001', state: 1 }] } }, 26, at, () => ({ available: '0' }));
+  }
+  const seen = summary(now, piece(1, timer(0)), piece(2, timer(1)), piece(0, timer(1)));
+  assert.deepEqual(seen.display.entries[0].production, { count: 0, nextAt: now + 16000, intervalMs: fourHours });
+  assert.equal(seen.display.entries[1].production.count, 1);
+  assert.equal(seen.display.entries[2].production, undefined);
+  assert.equal(seen.gifts, '0');
+  const next = now + 16000 + fourHours;
+  const later = summary(now + 20000, piece(1, timer(1, 4, next / 1000, fourHours)), piece(2, timer(4, 4, 0)));
+  assert.deepEqual(later.display.entries[0].production, { count: 1, nextAt: next, intervalMs: fourHours });
+  assert.deepEqual(later.display.entries[1].production, { count: 4, nextAt: null, intervalMs: fourHours });
+  assert.equal(later.gifts, '0');
+  for (const bytes of [undefined, Buffer.from([8, 128]), Buffer.alloc(88), timer(5), timer(1, 0), timer(2, 25),
+    timer(1, 3, 0), timer(1, 3, now - 61000), timer(1, 3, now + 2 * fourHours), timer(1, 3, next, 0),
+    timer(1, 3, now, 14400, 8), timer(1, 3, now, 14400, 40), timer('9007199254741000')]) {
+    const view = summary(now, piece(1, bytes));
+    assert.equal(view.display.used, 1);
+    assert.equal(view.display.entries[0].known, true);
+    assert.equal(view.display.entries[0].production, undefined);
+    assert.equal(view.gifts, '0');
+  }
+});
+
+test('次数耗尽时从装扮和背包独立找回现有成体，冲突数据只读且不补种', () => {
+  const shine = require('../src/services/ranch-shine');
+  const animal = { breed: '60002', cub: '67002', glow: { active: 2, color: { id: 2, score: 86, tier: 2 } } };
+  const piece = (id = uid, slot = 0) => ({ slot, uid: id, item: '2060002', box: { items: [
+    { id: '2060002', uid: id, detail: { animals: [animal] } },
+  ] } });
+  const held = piece(), placed = piece('0', 1);
+  const panel = (...pieces) => ({ kind: 3, pieces, effects: [] });
+  const adult = { id: held.item, count: '1', uid, item_detail: { ranch_product: {
+    src_animal_id: animal.breed, shine_item: animal.cub, glow: animal.glow,
+  } } };
+  const egg = { ...adult, id: '1060002', uid: '123' };
+  const state = (exhibits, physical_items = [egg], sceneExhibit) => {
+    const raw = { exhibit: exhibits && { exhibits }, sceneExhibit, bag: { physical_items },
+      cells: { facilities: [{ instance_id: '11', module_type: 10, facility_id: '8001001', state: 1 }] },
+      lab: { quotas: [{ pine_used: 3, pine_max: 3, coupon_used: 3, coupon_max: 3, reset_at: now + 70000 }] } };
+    const data = shine.summarize(raw, 32, now, () => ({ available: '0' }));
+    assert.equal(data.remaining.pine + data.remaining.coupons, 0);
+    return { shine: data, facilities: [], cubs: [], animals: [] };
+  };
+  const valid = state([panel(held)], [adult, egg]);
+  assert.equal(valid.shine.display.entries.length, 1);
+  assert.equal(valid.shine.display.available[0].uid, uid);
+  assert.equal(shine.collection(valid).count, 1);
+  const wrong = { slot: 0, uid: '0', item: '0' };
+  for (const args of [
+    [[panel(placed, wrong)]], [[{ ...panel(placed), kind: 1 }]], [null, [adult, egg]],
+    [[panel(placed, placed)]], [[panel()], [adult]], [[panel({ ...held, uid: '0' })], [adult]],
+    [[panel(placed), panel(placed)]], [[panel(held, held)]], [[panel(placed, piece('42', 4))]],
+    [[panel(placed), panel(wrong)]], [[panel()], [], panel(placed)], [undefined, [], panel(placed)],
+    [[panel(piece('0'))]], [[panel(piece('0'))], [adult]], [[panel(piece('0'))], [], panel(piece('0'))],
+  ]) {
+    const snapshot = state(...args);
+    const view = snapshot.shine.display;
+    assert.ok(view?.readOnly);
+    assert.equal(view.entries.filter(x => x.name === '闪耀鸭' && x.score === 86 && x.slot < 4).length, 1);
+    assert.deepEqual(view.available, []);
+    assert.equal(shine.collection(snapshot), null);
+    assert.throws(() => shine.prepare({ action: 'displayShine' }, { uid }, snapshot, null,
+      code => { throw new Error(code); }), /RANCH_STATE_CHANGED/);
+  }
+  for (const items of [[egg], [{ ...adult, count: '0' }], [{ ...adult, id: '2060003' }],
+    [{ ...adult, item_detail: { ranch_product: { ...adult.item_detail.ranch_product, shine_item: '67003' } } }],
+    [{ ...adult, item_detail: { ranch_product: { ...adult.item_detail.ranch_product, glow: null } } }]]) {
+    assert.equal(state(null, items).shine.display?.entries.length || 0, 0);
+  }
+});
+
+test('同次进场的闪耀展示可独立回读，旧副本不能开出放置或补齐报价', async () => {
+  const { Writer } = require('protobufjs/minimal');
+  const shine = require('../src/services/ranch-shine');
+  const panel = { kind: 3, pieces: [{ item: '2060002', slot: 1, box: { items: [{ id: '2060002',
+    detail: { animals: [{ breed: '60002', cub: '67002', glow: { color: { id: 1, score: 95, tier: 2 } } }] },
+  }] } }] };
+  const bytes = codec.encode('Exhibit', panel);
+  const initial = Writer.create().uint32(8).uint32(1).uint32(42).bytes(bytes).finish();
+  assert.deepEqual(shine.sceneDisplay(initial, codec), codec.decode('Exhibit', bytes));
+  for (const other of [null, Buffer.from([42, 128]), Buffer.concat([initial, initial]), Buffer.alloc(512001),
+    Writer.create().uint32(42).bytes(codec.encode('Exhibit', { kind: 1 })).finish()]) {
+    assert.equal(shine.sceneDisplay(other, codec), null);
+  }
+  for (const malformedDecor of [true, false]) {
+    const f = setup();
+    f.network.withRanchScene = fn => fn({ initial, assertCurrent() {} });
+    f.malformedDecor = malformedDecor;
+    f.decor = () => ({ kind: 3 });
+    const snapshot = result(await f.api.getState('shine'));
+    assert.equal(snapshot.shine.display.entries[0].name, '闪耀鸭');
+    assert.equal(snapshot.shine.display.entries[0].slot, 1);
+    assert.equal(snapshot.shine.display.readOnly, true);
+    assert.equal(shine.collection(snapshot), null);
+    assert.equal(shine.inspect(policy.normalizePolicy(collectSet), snapshot, 'research').reason, 'shine_collection_unavailable');
+    assert.equal((await f.api.prepare('displayShine', { uid })).ok, false);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('五色图鉴只在牧场主动查看，历史颜色、当前展示和产出相互独立', async () => {
+  const f = setup();
+  f.book = { type: 102, current_level: 2, total_progress: 7, next_level_progress: 15, has_claimable_reward: true,
+    list: [
+      { fruit_id: 2060002, shine: { collected_colors: 2, colors: [
+        { color: 5, count: 1, tier: 1, score: 42 }, { color: 1, count: 2, tier: 2, score: 3151 },
+      ] } },
+      { fruit_id: 2060003, shine: {} },
+      { fruit_id: 2060004, unlocked: true },
+    ] };
+  const initial = result(await f.api.getState('shine'));
+  assert.equal(initial.album, undefined);
+  assert.equal(f.bookRequests, undefined);
+  assert.equal(initial.shine.display.used, 0);
+  const state = result(await f.api.getState('album'));
+  assert.deepEqual(f.bookRequests, [{ type: 102, rarity: 0 }]);
+  assert.equal(state.shine, undefined);
+  assert.equal(state.album.canClaim, true);
+  assert.equal(state.album.level, 2);
+  assert.equal(state.album.points, 7);
+  assert.equal(state.album.next, 15);
+  const [duck, goose] = state.album.entries;
+  assert.equal(state.album.entries.length, 2);
+  assert.equal(duck.name, '鸭');
+  assert.equal(duck.collected, 2);
+  assert.deepEqual(duck.shades.map(s => s.count), [2, 0, 0, 0, 1]);
+  assert.deepEqual(duck.shades[0], { color: 1, name: '黄金', count: 2, tier: '流光', score: 3151 });
+  assert.equal(goose.collected, 0);
+  assert.equal(goose.shades.length, 5);
+  assert.deepEqual(f.writes, []);
+});
+
+test('图鉴等级不足不请求，错误类型和冲突的颜色明细不能编造成零进度', async () => {
+  const low = setup();
+  low.bag[1102] = 0;
+  assert.equal(result(await low.api.getState('album')).album.unlocked, false);
+  assert.equal(low.bookRequests, undefined);
+  const item = { fruit_id: 2060002, shine: { colors: [{ color: 1, count: 1 }] } };
+  for (const book of [
+    { type: 101 }, { type: 102, total_progress: -1 },
+    { type: 102, list: [item, item] },
+    { type: 102, list: [{ ...item, shine: { colors: [{ color: 1 }, { color: 1 }] } }] },
+    { type: 102, list: [{ ...item, shine: { colors: [{ color: 6 }] } }] },
+    { type: 102, list: [{ ...item, shine: { colors: [{ color: 1, count: -1 }] } }] },
+    { type: 102, list: [{ ...item, shine: { ...item.shine, collected_colors: 4 } }] },
+  ]) {
+    const f = setup();
+    f.book = book;
+    const reply = await f.api.getState('album');
+    assert.equal(reply.ok, false);
+    assert.equal(reply.code, 'RANCH_RESPONSE_MISMATCH');
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+function albumFixture() {
+  const f = setup();
+  f.book = { type: 102, current_level: 4, total_progress: 100, next_level_progress: 140, has_claimable_reward: true,
+    list: [{ fruit_id: 2060002, shine: { colors: [{ color: 3, count: 1 }] } }] };
+  f.levels = { current_level: 4, total_progress: 100, level_list: [
+    { level: 1, claimed: true, rewards: [{ id: '1007', count: '50' }] },
+    { level: 4, point_condition: 95, can_claim: true, rewards: [{ id: '1007', count: '70' }, { id: '1008', count: '1' }] },
+    { level: 2, point_condition: 10, can_claim: true, rewards: [{ id: '1007', count: '50' }] },
+    { level: 5, point_condition: 140, rewards: [{ id: '1007', count: '100' }] },
+  ] };
+  return f;
+}
+
+const albumOnly = { enabled: true, albumRewards: true, harvest: false, produce: false, clean: false, tasks: false };
+test('图鉴等级奖励先核对当前可领等级，汇总同币种，单次手动确认与展示位产出隔离', async () => {
+  const f = albumFixture();
+  const view = result(await f.api.getState('album'));
+  assert.deepEqual(view.album.reward.levels, [2, 4]);
+  assert.deepEqual(view.album.reward.items.map(x => [x.id, x.count]), [['1007', '120'], ['1008', '1']]);
+  assert.equal((await f.api.prepare('claimAlbum', { type: 101 })).ok, false);
+  const q = result(await f.api.prepare('claimAlbum', {}));
+  assert.deepEqual(q.costItems, []);
+  assert.equal(q.count, 2);
+  assert.deepEqual(f.writes, []);
+  const completed = result(await f.api.execute(q.id));
+  assert.equal(completed.outcome, 'confirmed', completed.message);
+  assert.equal(completed.snapshot.album.canClaim, false);
+  assert.deepEqual(f.sceneCosts.at(-1), { used: 10, allowed: 10 });
+  assert(f.sceneCosts.every(row => row.used <= row.allowed));
+  assert.deepEqual(completed.rewards, q.expectedRewards);
+  assert.equal(result(await f.make().execute(q.id)).replayed, true);
+  assert.equal((await f.api.prepare('claimAlbum', {})).ok, false);
+  assert.deepEqual(f.writes, [{ method: 'ClaimAllRewardsV2', input: { type: 102 } }]);
+});
+
+test('图鉴单独授权后按原托管调度，手动确认占用时让行，无资格不查等级及不重复发放', async () => {
+  const f = albumFixture();
+  assert.equal(policy.normalizePolicy({ enabled: true, tasks: true }).albumRewards, false);
+  result(await f.api.setAutomation({ ...albumOnly, albumRewards: false }));
+  await f.api.automate();
+  assert.equal(f.bookRequests, undefined);
+  result(await f.api.setAutomation(albumOnly));
+  const q = result(await f.api.prepare('claimAlbum', {}));
+  await f.api.automate();
+  assert.deepEqual(f.writes, []);
+  await f.api.cancel(q.id);
+  f.clock += 300000;
+  const receipt = result(await f.api.automate());
+  assert.equal(receipt.outcome, 'confirmed', JSON.stringify(receipt).slice(0, 180));
+  const reads = f.readLevels;
+  f.clock += 300000;
+  await f.api.automate();
+  assert.equal(f.readLevels, reads);
+  assert.deepEqual(f.writes.map(x => x.method), ['ClaimAllRewardsV2']);
+});
+
+test('图鉴等级、积分、资格或奖励变化后旧确认失效，缺明细时保留收集记录', async () => {
+  for (const change of [
+    f => f.levels.total_progress++,
+    f => f.levels.current_level++,
+    f => f.levels.level_list.push(f.levels.level_list[1]),
+    f => f.levels.level_list[1].claimed = true,
+    f => f.levels.level_list[1].level = 6,
+    f => f.levels.level_list[1].point_condition = 150,
+    f => f.levels.level_list[1].rewards = [],
+    f => f.levels.level_list[1].rewards[0].count = '0',
+    f => f.levels = null,
+  ]) {
+    const f = albumFixture();
+    change(f);
+    const { album } = result(await f.api.getState('album'));
+    assert.equal(album.reward, undefined);
+    assert.equal(album.entries.length, 1);
+    assert.equal((await f.api.prepare('claimAlbum', {})).ok, false);
+    assert.deepEqual(f.writes, []);
+  }
+  for (const change of [
+    f => f.book.has_claimable_reward = false,
+    f => f.levels.level_list[1].rewards[0].count = '71',
+    f => f.levels.level_list[1].level = 3,
+  ]) {
+    const f = albumFixture();
+    const q = result(await f.api.prepare('claimAlbum', {}));
+    change(f);
+    await f.api.execute(q.id);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('图鉴回执必须逐级、逐物品一致，超时或状态滞后不重发', async () => {
+  for (const alter of [
+    x => x.current_level = 1,
+    x => x.current_level = 5,
+    x => x.claimed_level_ids = [4, 4],
+    x => x.claimed_level_ids = [4, 3],
+    x => x.total_rewards = [],
+    x => x.total_rewards[0].count = '69',
+    x => x.total_rewards.push({ id: '1007', count: '0' }),
+    null,
+  ]) {
+    const f = albumFixture();
+    f.alter = alter;
+    f.stillOpen = !alter;
+    const q = result(await f.api.prepare('claimAlbum', {}));
+    assert.equal(result(await f.api.execute(q.id)).outcome, 'unknown');
+    assert.equal(result(await f.make().execute(q.id)).replayed, true);
+    assert.equal(f.writes.length, 1);
+  }
+  const f = albumFixture();
+  f.error = new Error('timeout');
+  result(await f.api.setAutomation(albumOnly));
+  await f.api.automate();
+  f.error = undefined;
+  for (let i = 0; i < 4; ++i) { f.clock += 300000; await f.api.automate(); }
+  assert.equal(f.writes.length, 1);
+});
+
+// Construct field 27 independent of the production schema. The adjacent flag
+// and the mutation submessage alone do not identify an individual shine cub.
+function coopAnimal(n, slot = 1, type = 0, item = 67000 + n, flag = 1) {
+  const { Writer } = require('protobufjs/minimal');
+  const data = Writer.create().uint32(8).int64(11).uint32(16).int32(slot)
+    .uint32(24).int32(70 + slot).uint32(32).int64(60000 + n).uint32(40).int32(1)
+    .uint32(80).int64(now + 4320000);
+  if (flag) data.uint32(208).int32(flag);
+  if (item) data.uint32(216).int64(item);
+  if (type !== null)
+    data.uint32(242).bytes(Writer.create().uint32(8).int32(type).uint32(64).bool(true).finish());
+  const row = codec.decode('AnimalDetail', data.finish());
+  if (row.mutation == null) delete row.mutation;
+  return row;
+}
+
+test('窝舍独立标识四种闪耀幼崽，不依赖面板放养、剩余次数或变异类型', async () => {
+  const f = setup();
+  f.animals = [2, 3, 4, 5].map((n, i) => coopAnimal(n, i + 1, [0, 2, 0, null][i]));
+  f.used = 3;
+  f.paid = 3;
+  for (const view of ['animals', 'shine', 'animals', 'shine']) {
+    f.api = f.make();
+    const state = result(await f.api.getState(view));
+    assert.deepEqual(state.animals.map(x => x.name), ['闪耀鸭', '闪耀鹅', '闪耀兔子', '闪耀火鸡']);
+    assert.deepEqual(state.animals.map(x => x.shineCubId), ['67002', '67003', '67004', '67005']);
+    assert.deepEqual(state.animals.map(x => x.mutation?.mutation_type), [0, 2, 0, undefined]);
+    assert(state.animals.every(x => x.shineFromScene));
+    assert.equal(state.facilities[0].ranch.openSlots, 0);
+    if (view === 'shine') {
+      assert.deepEqual(state.shine.collection.rows.map(x => x.status), ['stored', 'raising', 'raising', 'raising']);
+      assert.equal(state.shine.collection.count, 4);
+    }
+    for (const row of f.animals) { row.stage = Math.min(3, row.stage + 1); row.grow_ready_at_ms = String(f.clock + 12000); }
+  }
+  assert.deepEqual(f.writes, []);
+});
+
+test('已有闪耀鹅和鸭时补齐只选择新物种，空位换上普通鹅、巨大鹅不会继承', async () => {
+  const f = setup();
+  const shine = require('../src/services/ranch-shine');
+  const next = async () => {
+    const state = result(await f.api.getState('shine'));
+    return shine.inspect(policy.normalizePolicy(collectSet), state, 'research');
+  };
+  f.animals = [coopAnimal(3)];
+  assert.equal((await next()).selected.input.animalId, '60004');
+  f.animals.push(coopAnimal(4, 2, 0, 67004, 0), coopAnimal(5, 3, 0, 67005, 0));
+  assert.equal((await next()).reason, 'shine_complete');
+  assert.equal((await next()).reason, 'shine_complete');
+  for (const type of [0, 1, null]) {
+    f.animals[0] = coopAnimal(3, 1, type, 0);
+    const state = result(await f.api.getState('animals'));
+    assert.equal(state.animals[0].shineCubId, undefined);
+    assert.equal(state.animals[0].name, type === 1 ? '巨大鹅' : '鹅');
+    assert.equal((await next()).selected.input.animalId, '60003');
+  }
+  assert.deepEqual(f.writes, []);
+});
+
+test('闪耀幼崽编号和品种或变异冲突时，拒用旧来源并保留预算', async () => {
+  const shine = require('../src/services/ranch-shine');
+  for (const [type, id] of [[0, 67004], [1, 67003], [2, 67002], [0, 67099]]) {
+    const f = setup();
+    f.animals = [coopAnimal(3, 1, type, id)];
+    const state = result(await f.api.getState('shine'));
+    const row = state.animals[0];
+    assert.equal(row.shineConflict, true);
+    assert.equal(row.shineCubId, undefined);
+    assert(!row.name.includes('闪耀'));
+    assert.equal(shine.markCub(row, [{ ...row, itemId: '67003' }]), undefined);
+    assert.equal(state.shine.collection, null);
+    assert.equal(shine.inspect(policy.normalizePolicy(collectSet), state, 'research').reason, 'shine_collection_unavailable');
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('放养比对服务端幼崽编号，编号冲突时不接受空变异或已变异回执', async () => {
+  for (const [type, id, expected] of [[null, '67002', 'confirmed'], [0, '67002', 'confirmed'],
+    [0, '67003', 'unknown'], [2, '67003', 'unknown'], [1, '67002', 'unknown']]) {
+    const f = setup();
+    f.bag[67002] = 1;
+    f.baby = true;
+    f.placedDetail = { shine_cub_item_id: id, ...(type != null && { mutation: { mutation_type: type } }) };
+    const q = result(await f.api.prepare('place', { ranchId: '11', itemId: '67002', count: 1 }));
+    const x = result(await f.api.execute(q.id));
+    assert.equal(x.outcome, expected);
+    assert.equal(result(await f.api.execute(q.id)).replayed, true);
+    assert.equal(f.writes.length, 1);
+  }
 });

@@ -1,5 +1,6 @@
 'use strict';
 const market = require('./ranch-market');
+const growth = require('./ranch-growth');
 const shine = require('./ranch-shine');
 
 const manual = require('../gameConfig/RanchManual.json');
@@ -128,7 +129,7 @@ function bagEntries(bag) {
 function balance(bag, id, spendAt) {
     id = positiveId(id);
     if (!bag) return { resourceKey: `item:${id}`, state: 'unavailable', total: null, locked: null, available: null };
-    let total = 0n; let locked = 0n; let expired = 0n;
+    let total = 0n; let locked = 0n; let expired = 0n; let untimed = 0n;
     for (const item of bagEntries(bag)) {
         if (positiveId(item.id) !== id) continue;
         const count = BigInt(decimal(item.count, '物品数量'));
@@ -136,10 +137,14 @@ function balance(bag, id, spendAt) {
         if (item.is_locked === true || item.locked === true) locked += count;
         else if (spendAt !== undefined) {
             const expiresAt = BigInt(signedMetadata(item.expire_time ?? 0, '物品到期时间'));
-            if (expiresAt !== 0n && expiresAt * 1000n <= BigInt(spendAt + 2500)) expired += count;
+            // An undated dung stack can carry the zero date (0001-01-01 UTC)
+            // as Unix seconds. Other negative values are not evidence of validity.
+            if (id === '7002' && expiresAt === -62135596800n) untimed += count;
+            else if (expiresAt !== 0n && expiresAt * 1000n <= BigInt(spendAt + 2500)) expired += count;
         }
     }
-    return { resourceKey: `item:${id}`, state: 'known', total: total.toString(), locked: locked.toString(), available: (total - locked - expired).toString() };
+    return { resourceKey: `item:${id}`, state: 'known', total: total.toString(), locked: locked.toString(), available: (total - locked - expired).toString(),
+        ...(spendAt !== undefined && { expired: expired.toString(), untimed: untimed.toString() }) };
 }
 
 function taskList(reply) {
@@ -156,7 +161,7 @@ function taskList(reply) {
         result.set(id, { id, category: row.task_type === 5 ? 'daily' : 'growth', desc: row.desc || `任务${id}`, total, progress,
             unlocked: row.is_unlocked === true, claimed: row.is_claimed === true,
             canClaim: row.is_unlocked === true && row.is_claimed !== true && BigInt(total) > 0n && BigInt(progress) >= BigInt(total),
-            ...(id === '300018' && row.task_type === 4 ? { upgradeFacilityModuleType: 6, upgradeFacilityLevel: 2 } : {}),
+            ...growth.objective(row, id, total),
             rewards: (row.rewards || []).map(itemDto) });
     }
     return [...result.values()];
@@ -166,11 +171,58 @@ function eggSaleTask(tasks) {
     return tasks?.find(row => row.id === EGG_SALE_TASK && row.desc === '出售鸡蛋');
 }
 
+const cubOffers = manual.goods.filter(row => row.shop_id === 5).sort((a, b) => a.ranch_level - b.ranch_level);
+const chartEnd = manual.levels.at(-1);
+
+function needsUnlocks(bag, facility) {
+    if (BigInt(balance(bag, '1102').total) <= BigInt(chartEnd.exp)) return false;
+    if (!facility) return true;
+    return upgradeLevel(facility) > chartEnd.level;
+}
+
+function upgradeLevel(facility) {
+    const { next } = upgradeConfigs(facility);
+    return Number(/^RANCH_LEVEL:(\d+)$/.exec(next?.upgrade_conditions || '')?.[1]) || null;
+}
+
+// A complete run of unlocked, level-gated cub offers establishes a minimum
+// ranch level. Sold out or unaffordable offers can still be unlocked.
+function cubUnlocks(shop) {
+    if (!Array.isArray(shop?.goods_list)) return null;
+    const seen = new Map();
+    for (const row of shop.goods_list) {
+        const config = goods.get(String(row?.id));
+        if (config?.shop_id !== 5) continue;
+        const gates = Array.isArray(row.conds) && row.conds.filter(cond => cond?.type === 3);
+        if (seen.has(config.id) || String(row.item_id) !== String(config.item_id)
+            || gates?.length !== 1 || !Number.isSafeInteger(config.ranch_level)
+            || String(gates[0].param) !== String(config.ranch_level)
+            || typeof row.unlocked !== 'boolean') return null;
+        seen.set(config.id, row.unlocked);
+    }
+    if (!cubOffers.length || seen.size !== cubOffers.length) return null;
+    let last = null, next = null, unlocked = 0;
+    for (const row of cubOffers) {
+        const cub = cubs.get(String(row.item_id));
+        if (!cub || (last && last.level >= row.ranch_level)) return null;
+        const mark = { level: row.ranch_level, name: cub.name };
+        if (!seen.get(row.id)) {
+            next ||= mark;
+        } else {
+            if (next) return null;
+            last = mark;
+            unlocked++;
+        }
+    }
+    return { unlocked, total: seen.size, last, next };
+}
+
 function shopCards(raw, nowMs) {
     if (!raw.shop) return null;
     const shopId = positiveId(raw.shopId, '商店');
     if (!['5', '6'].includes(shopId) || !Array.isArray(raw.shop.goods_list)) fail('INVALID_ARGUMENT', '商店未确认');
-    return { shopId, goods: raw.shop.goods_list.map(row => {
+    const unlocks = shopId === '5' ? cubUnlocks(raw.shop) : null;
+    return { shopId, ...(unlocks && { unlocks }), goods: raw.shop.goods_list.map(row => {
         const id = positiveId(row.id); const config = goods.get(id);
         const itemId = positiveId(row.item_id);
         const valid = !!config && String(config.shop_id) === shopId && String(config.item_id) === itemId && items.has(String(config.price_id));
@@ -182,7 +234,9 @@ function shopCards(raw, nowMs) {
         const price = valid ? itemDto({ id: config.price_id, count: discount ? row.discount_price : row.price }) : null;
         const reward = itemDto({ id: itemId, count: row.item_count });
         const expired = row.is_display_countdown === true && BigInt(signedMetadata(row.end_time, '商品结束时间')) <= now;
-        return { id, reward, price, animal: cubs.get(itemId) || null, maxCount: config?.one_buy_count || 0, remaining,
+        const animal = cubs.get(itemId) || null;
+        return { id, reward, price, animal, maxCount: config?.one_buy_count || 0, remaining,
+            ...(animal && valid ? { produce: itemDto(animal.byproduct_item), product: itemDto(animal.product_item) } : {}),
             available: valid && row.unlocked === true && row.owned !== true && !expired && reward.count !== '0' && remaining !== '0',
             requiredLevel: (row.conds || []).find(cond => cond.type === 3)?.param?.toString() || null };
     }) };
@@ -267,8 +321,18 @@ function normalizeState(raw, nowMs = Date.now()) {
     const entries = bagEntries(raw?.bag);
     if (!Array.isArray(raw?.cells?.facilities)) fail('RANCH_RESPONSE_MISMATCH', '牧场设施未确认');
     const exp = balance(raw.bag, '1102').total;
-    const level = [...manual.levels].reverse().find(row => BigInt(row.exp) <= BigInt(exp));
-    const next = manual.levels.find(row => row.level === level?.level + 1);
+    const chart = [...manual.levels].reverse().find(row => BigInt(row.exp) <= BigInt(exp));
+    const next = manual.levels.find(row => row.level === chart?.level + 1);
+    const shop = shopCards(raw, nowMs);
+    const unlocks = shop?.shopId === '5' ? shop.unlocks : raw.cubUnlocks;
+    const tasks = taskList(raw.tasks);
+    const advanced = chart === chartEnd && BigInt(exp) > BigInt(chartEnd.exp);
+    const byCub = advanced && unlocks?.last?.level > chartEnd.level;
+    const floor = byCub ? unlocks.last : chart;
+    const taskLevel = advanced && growth.confirmedLevel(tasks ?? raw.recentGrowth, unlocks);
+    const byTask = taskLevel && taskLevel > floor.level;
+    const level = byTask ? { level: taskLevel } : floor;
+    const levelState = !level ? 'unavailable' : next ? 'known' : level.level === growth.levelCap ? 'max' : 'minimum';
     const ownFacilities = raw.cells.facilities.filter(row => facilityTypes.has(row.module_type)).map(row => {
         const id = positiveId(row.instance_id);
         const config = facilities.get(String(row.facility_id));
@@ -297,7 +361,8 @@ function normalizeState(raw, nowMs = Date.now()) {
                         infantReadyAtMs: optionalTime(animal.infant_ready_at_ms, '动物阶段时间'), growReadyAtMs: optionalTime(animal.grow_ready_at_ms, '动物阶段时间'),
                         produceReadyAtMs: optionalTime(animal.produce_ready_at_ms, '动物阶段时间'), matureReadyAtMs: optionalTime(animal.mature_ready_at_ms, '动物阶段时间'),
                         mutation: animal.mutation || null };
-                    shine.markCub(dto, raw.shinePlacements);
+                    shine.markCub(dto, raw.shinePlacements, animal);
+                    if (dto.shineConflict && mutationType === 2) dto.name = cfg?.name || `动物${animalId}`;
                     return dto;
                 }),
                 shelves: (ranch.shelves || []).map(shelf => ({ slot: shelf.slot_index, remaining: decimal(shelf.total_remain), canCollect: shelf.can_collect === true,
@@ -316,19 +381,29 @@ function normalizeState(raw, nowMs = Date.now()) {
         husbandryType: cubAnimal(item.id) ? (cubAnimal(item.id).husbandry_type === '窝' ? 1 : 2) : null,
         sellPrices: (item.show?.sells || []).map(itemDto), canSell: physicalItems.has(item) && salePrices(item).length > 0,
         product: item.item_detail?.ranch_product || null }));
-    const state = { unlocked: true, sceneId: 2, serverTime: nowMs, level: level?.level ?? null, levelState: level ? 'known' : 'unavailable',
-        exp, currentExp: level ? (BigInt(exp) - BigInt(level.exp)).toString() : null,
-        neededExp: next && level ? (BigInt(next.exp) - BigInt(level.exp)).toString() : null,
+    const state = { unlocked: true, sceneId: 2, serverTime: nowMs, level: level?.level ?? null, levelState, levelCap: growth.levelCap,
+        ...(byTask ? { levelFromTask: true } : byCub && { levelCub: level.name }),
+        exp, currentExp: next && chart ? (BigInt(exp) - BigInt(chart.exp)).toString() : null,
+        neededExp: next && chart ? (BigInt(next.exp) - BigInt(chart.exp)).toString() : null,
         facilities: ownFacilities, animals: ownFacilities.flatMap(row => row.ranch?.animals || []), inventory, bag: inventory,
         cubs: inventory.filter(item => item.animalId), grass: balance(raw.bag, '7001').available,
         currencies: ['1007', '1002', '1005', '1008', '7002'].map(id => {
             const wallet = balance(raw.bag, id, raw.market ? nowMs : undefined);
             return { ...itemDto({ id, count: wallet.total }), ...wallet };
         }),
+        ...(raw.album !== undefined && { album: shine.album(raw.album, metadata.animals, itemDto, fail) }),
         ...(raw.shineView && { shine: shine.summarize(raw, level?.level, nowMs, balance) }),
         ...(raw.market && { market: market.snapshot(raw.market, nowMs, level?.level, itemDto) }),
         ...(raw.mallGift !== undefined && { mallGift: mallGiftState(raw, nowMs) }),
-        shop: shopCards(raw, nowMs), tasks: taskList(raw.tasks), tasksState: raw.tasks ? 'known' : 'unavailable' };
+        shop, tasks, tasksState: raw.tasks ? 'known' : 'unavailable' };
+    if (state.market?.status === 'open') {
+        state.market.wallets = state.currencies.filter(row => Object.hasOwn(market.CURRENCIES, row.id))
+            .map(({ id, available, locked, expired }) => ({ id, available, locked, expired }));
+    }
+    if (state.album?.canClaim) {
+        const reward = require('./ranch-album-reward').preview(state.album, raw.albumLevels, itemDto);
+        if (reward) state.album.reward = reward;
+    }
     if (state.shine?.unlocked && raw.exhibit) state.shine.collection = shine.collection(state);
     return state;
 }
@@ -376,13 +451,15 @@ function selectedFacility(rows, instanceId) {
 function planAction(action, input = {}, raw, nowMs = Date.now()) {
     const state = normalizeState(raw, nowMs);
     const labels = { activateLab: '启用动物培育所', research: '培育闪耀幼崽', displayShine: '放置闪耀装扮', exchange: '兑换牧场集市商品', buy: '购买牧场商品', place: '放养幼崽', addGrass: '补充牧草', produce: '牧场生产', harvest: '牧场收获', clean: '清理牧场',
-        claimTasks: '领取牧场任务', claimMallGift: '领取牧场每日礼包', sell: '出售牧场产物', upgrade: '开始升级', completeUpgrade: '完成升级' };
+        claimTasks: '领取牧场任务', claimAlbum: '领取五色图鉴等级奖励', claimMallGift: '领取牧场每日礼包', sell: '出售牧场产物', upgrade: '开始升级', completeUpgrade: '完成升级' };
     if (!labels[action]) fail('INVALID_ARGUMENT', '不支持的牧场操作');
     const plan = { action, label: labels[action], route: action, payload: {}, costItems: [], expectedRewards: [], marker: null, count: 1 };
     if (['activateLab', 'research', 'displayShine'].includes(action)) {
         shine.prepare(plan, input, state, itemDto, fail);
     } else if (action === 'exchange') {
         Object.assign(plan, market.planExchange(state, input, itemDto, fail));
+    } else if (action === 'claimAlbum') {
+        require('./ranch-album-reward').prepare(plan, input, state.album, fail);
     } else if (action === 'claimMallGift') {
         if (Object.keys(input).length) fail('INVALID_ARGUMENT', '每日礼包无需指定商品或数量');
         if (state.mallGift?.status !== 'ready') fail('RANCH_STATE_CHANGED', '当前没有可领取的牧场每日礼包');
@@ -535,5 +612,5 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
     return plan;
 }
 
-module.exports = { cubAnimal, giantCub, decimal, positiveId, positiveCount, balance, itemDto, normalizeState, planAction, selectedFacility, metadata, taskList,
+module.exports = { cubUnlocks, needsUnlocks, upgradeLevel, cubAnimal, giantCub, decimal, positiveId, positiveCount, balance, itemDto, normalizeState, planAction, selectedFacility, metadata, taskList,
     eggSaleTask, automaticSaleItems, EGG_SALE_TASK, EGG_ITEM, ranchDay, nextRanchDay, mallGiftOffer, dailyMallLimit, mallGiftReward };

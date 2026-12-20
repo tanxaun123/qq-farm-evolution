@@ -1,6 +1,6 @@
 const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
 const { ranchDay } = require('../services/ranch-model');
-const RANCH_VIEWS = ['shine', 'animals', 'overview', 'shop', 'market', 'tasks', 'mallGift'];
+const RANCH_VIEWS = ['shine', 'album', 'animals', 'overview', 'shop', 'market', 'tasks', 'mallGift'];
 const RANCH_SHOPS = ['5', '6'];
 // 这些失败发生在发送前的本地闸门（农场收获优先、请求预算、场景占用/恢复中），
 // 没有上游读。面板按 5s 重试时若复用 60s 片段缓存，会一直返回同一条错误，
@@ -15,8 +15,15 @@ function nextShineChange(data) {
   const now = data?.serverTime;
   if (!data?.shine?.unlocked || !Number.isSafeInteger(now) || now <= 0 || !Array.isArray(data.animals)) return 0;
   let next = Infinity;
+  // A slot can fill before either a growing animal or the normal read cache
+  // expires. Use one clock for the complete snapshot, including an empty coop.
+  for (const entry of data.shine.display?.entries || []) {
+    const at = entry?.production?.nextAt;
+    if (entry?.slot > 0 && Number.isSafeInteger(at) && at > now && at - now <= 14460000)
+      next = Math.min(next, at);
+  }
   for (const animal of data.animals) {
-    if ((!animal?.shineCubId && animal?.mutation?.mutation_type !== 2)
+    if (animal?.shineConflict || (!animal?.shineCubId && animal?.mutation?.mutation_type !== 2)
       || animal.canHarvest || animal.canProduce || animal.grassBlocked) continue;
     for (const deadline of [animal.infantReadyAtMs, animal.growReadyAtMs, animal.deliveringUntilMs,
       animal.produceReadyAtMs, animal.matureReadyAtMs]) {

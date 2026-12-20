@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const model = require('./ranch-model');
 const market = require('./ranch-market');
+const shine = require('./ranch-shine');
 const social = require('./ranch-social');
 const friends = require('./ranch-friend');
 const cans = require('./ranch-task-cans');
@@ -19,6 +20,7 @@ const planIdentity = plan => digest({ action: plan.action, route: plan.route, pa
   costs: plan.costItems, rewards: plan.expectedRewards, targets: receiptTargets(plan),
   ...(plan.upgradeTarget && { upgradeTarget: plan.upgradeTarget }), ...(plan.friendOffers && { friendOffers: plan.friendOffers }),
   ...(plan.canTarget && { canTarget: plan.canTarget, bucketId: plan.bucketId, seconds: plan.seconds }),
+  ...(plan.albumLevels && { albumLevels: plan.albumLevels }),
   ...(plan.shineTerms && { shineTerms: plan.shineTerms }),
   ...(plan.marketTerms && { marketTerms: plan.marketTerms }),
   ...(plan.taskSale && { taskSale: plan.taskSale }),
@@ -64,6 +66,8 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
     ({ rewards, completed } = social.verify(plan, reply, afterFriend));
   } else if (friends.actions.has(plan.action)) {
     ({ rewards, completed, stealReceipt } = friends.verify(plan, reply));
+  } else if (plan.action === 'claimAlbum') {
+    rewards = require('./ranch-album-reward').verify(plan, reply, after, sameItems, unknown);
   } else if (plan.action === 'claimTasks') {
     rewards = reply.items || [];
     if (!sameItems(rewards, plan.expectedRewards)) unknown('任务奖励回执未完全匹配，请核对领取状态');
@@ -107,9 +111,12 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
           || !animal || String(animal.animal_id) !== target.animal_id
           || prior?.animals.some(value => String(value.animal_inst_id) === String(row.target_id)))
           unknown('放养回执与新增动物或目标栏舍不匹配，请核对结果');
+        const currentCub = shine.sceneCub(animal);
+        if (currentCub === null || (currentCub && currentCub.itemId !== target.shine_cub_item_id))
+          unknown('窝舍返回的幼崽与放养目标不匹配，请核对库存');
         if (target.shine_cub_item_id && animal.mutation?.mutation_type !== 2) {
           // 幼年期可暂时返回 0。仅接受空位中的新幼崽，下面还会逐笔核对闪耀幼崽实扣。
-          const baby = animal.mutation?.mutation_type === 0 && animal.stage === 1
+          const baby = (animal.mutation?.mutation_type === 0 || currentCub) && animal.stage === 1
             && animal.slot_index > 0 && Number(animal.grow_ready_at_ms) > now
             && String(model.cubAnimal(target.shine_cub_item_id)?.id) === target.animal_id
             && current.animals.length === prior.animals.length + plan.count
@@ -148,11 +155,17 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
   }
   if (plan.action === 'exchange' || plan.action === 'research') {
     for (const reward of plan.expectedRewards) {
-      if (BigInt(model.balance(after.bag, reward.id).total) - BigInt(model.balance(before.bag, reward.id).total) !== BigInt(reward.count))
-        unknown('奖励未能在牧场库存中核对，已保留本次操作记录');
+      const delta = BigInt(model.balance(after.bag, reward.id).total) - BigInt(model.balance(before.bag, reward.id).total);
+      if (delta === 0n && market.farmReward(plan)) {
+        // Card, limit, exact award and ranch debit have all matched above.
+        // A separate farm inventory delta is required after scene restoration.
+        throw Object.assign(new Error('已核对集市回执和扣费，化肥尚未在农场背包核实，本轮不会重复兑换'),
+          { code: 'RANCH_FARM_DELIVERY', rewards: sumItems(rewards) });
+      }
+      if (delta !== BigInt(reward.count)) unknown('奖励未能在牧场库存中核对，已保留本次操作记录');
     }
   }
-  const success = { activateLab: '培育所已启用', research: '已核对培育消耗，闪耀幼崽已入库', displayShine: '装扮已放置', upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
+  const success = { claimAlbum: '五色图鉴等级奖励已领取', activateLab: '培育所已启用', research: '已核对培育消耗，闪耀幼崽已入库', displayShine: '装扮已放置', upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
   const partial = (completed < plan.count && plan.action !== 'cleanFriend') || stealReceipt?.valid === false;
   return { outcome: partial ? 'partial' : 'confirmed', completed, requested: plan.count, ...(stealReceipt && { stealReceipt }),
     ...(partial && ['harvest', 'produce', 'clean'].includes(plan.action) && { verifiedKeys: reply.op_results.map(row => `${row.facility_inst_id}:${row.kind}:${row.target_id}`) }),
