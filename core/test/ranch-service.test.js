@@ -123,9 +123,10 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
           reply = await f.onCan(method, request);
         } else if (method === 'PutHazard') {
           assert.deepEqual(request, { host_gid: '73', ranch_inst_id: '51', count: '1', op_id: '11003' });
-          const hazard = { hazard_id: '37', owner: String(gid), hazard_type: 1 };
+          const hazard = { hazard_id: String(36 + writes), owner: String(gid), hazard_type: 1 };
           f.friendRanches[0].hazards.push(hazard);
-          reply = { actual_count: '1', remaining_times: '1', hazards: [hazard], rewards: [] };
+          const op = f.opTimes.find(x => x.op_id === '11003');
+          reply = { actual_count: '1', remaining_times: String(Number(op.remaining_times) - 1), hazards: [hazard], rewards: [] };
         } else if (method === 'ClientReportProgress') {
           assert.deepEqual(request, { task_id: '300008', progress: '1' });
           f.tasks.find(task => task.id === request.task_id).progress = request.progress;
@@ -4344,10 +4345,10 @@ async function mosquitoFixture(extra = {}) {
   return f;
 }
 
-test('ranch mischief requires an explicit target and daily budget and uses the existing help opportunity', async () => {
+test('ranch mischief requires an explicit target and uses the existing help opportunity', async () => {
   const blank = fixture();
   assert.equal((await blank.service.getAutomation()).data.policy.friendMosquito, false);
-  for (const bad of [{}, { mosquitoTarget: '73' }, { mosquitoTarget: '73', mosquitoDailyLimit: 4 },
+  for (const bad of [{}, ...[-1, 1.2, '', '0', null, true, Number.MAX_SAFE_INTEGER + 1].map(mosquitoDailyLimit => ({ mosquitoTarget: '73', mosquitoDailyLimit })),
     { mosquitoTarget: '0', mosquitoDailyLimit: 1 }]) {
     assert.equal((await blank.service.setAutomation({ enabled: true, friendMosquito: true, ...bad })).ok, false);
   }
@@ -5059,5 +5060,128 @@ test('等级进度跨连接、过期、经验变化、任务消失或执行前�
     const result = await f.service.execute(quote.data.id);
     assert.equal(result.ok, false);
     assert.equal(f.writes, 0);
+  }
+});
+
+test('按游戏剩余额度可超过三次，满栏暂停，换日和重启按回执核对总量', async () => {
+  const f = await mosquitoFixture({ mosquitoDailyLimit: 0 });
+  const op = f.opTimes[0];
+  Object.assign(op, { times_limit: '8', used_times: '3', remaining_times: '5' });
+  const attempt = async () => {
+    f.advance(601000);
+    await f.make().automate('help');
+  };
+  const complete = async () => {
+    const before = f.writes;
+    await attempt();
+    assert.equal(f.writes, before + 1);
+    op.used_times = String(Number(op.used_times) + 1);
+    op.remaining_times = String(Number(op.remaining_times) - 1);
+    const state = (await f.make().getAutomation()).data;
+    assert.equal(state.mosquitoRemaining, op.remaining_times);
+  };
+  for (let i = 0; i < 3; i++) await complete();
+  await attempt();
+  assert.equal(f.writes, 3, '共用同一窝舍的三只还在，不能再放');
+  f.friendRanches[0].hazards = [];
+  await complete();
+  await complete();
+  assert.equal(f.writes, 5);
+  await attempt();
+  assert.equal(f.writes, 5, '剩余次数耗尽，即使窝舍有空位也不能放');
+  Object.assign(op, { used_times: '7', remaining_times: '1' });
+  await attempt();
+  assert.equal(f.writes, 5, '清空后仍然不能复用当天过期的额度');
+  f.advance(86400000);
+  assert.equal((await f.make().getAutomation()).data.mosquitoRemaining, undefined);
+  await complete();
+  assert.equal((await f.make().getAutomation()).data.usage.mosquito, '1');
+});
+
+test('指定好友默认使用游戏额度，保留更低的自定次数并拒绝过期的次数信息', async () => {
+  const f = await mosquitoFixture({ mosquitoDailyLimit: undefined });
+  assert.equal((await f.service.getAutomation()).data.policy.mosquitoDailyLimit, 0);
+  await f.service.automate('help');
+  assert.equal(f.writes, 1);
+  f.friendRanches[0].hazards = [];
+  f.advance(601000);
+  await f.make().automate('help');
+  assert.equal(f.writes, 1, '相同额度未被重复使用');
+  assert.equal((await f.make().getAutomation()).data.usage.mosquito, '1');
+  const manual = await mosquitoFixture({ mosquitoDailyLimit: 7 });
+  assert.equal((await manual.make().getAutomation()).data.policy.mosquitoDailyLimit, 7);
+});
+
+test('自动出售同名普通与闪耀产物分别按批定价，重放不复卖并保留装扮', async () => {
+  const f = fixture();
+  const fromDuck = { src_item_id: '1060002', src_animal_id: '60002', shine_item: '67002', shine_weight: 35 };
+  const stack = (uid, id, count, price, mark) => saleStack(uid, id, count, {
+    show: { sells: [{ id: '1007', count: String(price) }] }, item_detail: { ranch_product: mark },
+  });
+  f.products.push(stack('411', '1060002', 3, 11, fromDuck), stack('412', '1060002', 2, 7, {}),
+    stack('413', '2060002', 1, 900, { ...fromDuck, src_item_id: '2060002' }),
+    stack('414', '67002', 1, 35, {}), stack('415', '1060004', 5, 12, {
+      src_item_id: '1060004', src_animal_id: '60004', shine_item: '67004', shine_weight: 12,
+    }));
+  await setOnlyAutomation(f, { sellProducts: true });
+  const result = await f.service.automate();
+  assert.equal(result.data.outcome, 'confirmed');
+  assert.deepEqual(f.products.map(row => row.count), ['0', '0', '1', '1', '0']);
+  assert.deepEqual(result.data.rewards.map(row => [row.id, row.count]), [['1007', '107']]);
+  assert.equal((await f.service.getAutomation()).data.usage['sell:1060002'], '5');
+  assert.equal((await f.make().execute(result.data.id)).data.replayed, true);
+  f.advance(300001);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal(f.writes, 1);
+});
+
+test('同一批次在确认前失去闪耀来源时即使单价相同也要重新核对', async () => {
+  const f = fixture();
+  const product = { src_item_id: '1060003', src_animal_id: '60003', shine_item: '67003', shine_weight: 15 };
+  f.products.push(saleStack('455', '1060003', 4, { item_detail: { ranch_product: product } }));
+  const quote = await f.service.prepare('sell', { all: true });
+  assert.equal(quote.data.costItems[0].shineSource, '闪耀鹅');
+  f.products[0].item_detail = { ranch_product: { src_item_id: '1060003' } };
+  assert.equal((await f.service.execute(quote.data.id)).code, 'RANCH_STATE_CHANGED');
+  assert.equal(f.writes, 0);
+});
+
+test('同名普通与闪耀鸭蛋分开列示，同来源多批按各自单价核价和扣减', async () => {
+  const f = fixture();
+  const mark = { src_item_id: '1060002', src_animal_id: '60002', shine_item: '67002', shine_weight: 8 };
+  const eggs = (uid, count, price, shiny) => saleStack(uid, '1060002', count, {
+    show: { sells: [{ id: '1007', count: String(price) }] }, ...(shiny && { item_detail: { ranch_product: mark } }),
+  });
+  f.products.push(eggs('555', 2, 6, true), eggs('556', 2, 4, false), eggs('557', 3, 7, true));
+  const quote = await f.service.prepare('sell', { all: true });
+  assert.deepEqual(quote.data.costItems.map(x => [x.shineSource || '普通', x.count]), [['普通', '2'], ['闪耀鸭', '5']]);
+  assert.equal(quote.data.expectedRewards[0].count, '41');
+  const result = await f.service.execute(quote.data.id);
+  assert.equal(result.data.outcome, 'confirmed');
+  assert.equal(result.data.rewards[0].count, '41');
+  assert.equal(f.writes, 1);
+});
+
+test('只收获闪耀货架产物也优先触发出售，未开启出售的账号不交易', async () => {
+  for (const sellProducts of [false, true]) {
+    const f = fixture();
+    await setOnlyAutomation(f, { harvest: true, sellProducts });
+    f.beforeWrite(() => {
+      if (f.writes === 0) f.products.push(saleStack('588', '1060005', 3, {
+        item_detail: { ranch_product: { src_item_id: '1060005', src_animal_id: '60005', shine_item: '67005', shine_weight: 8 } },
+        show: { sells: [{ id: '1007', count: '8' }] },
+      }));
+    });
+    assert.equal((await f.service.automate()).data.action, 'harvest');
+    assert.equal(f.products[0].count, '3');
+    f.advance(31000);
+    const next = await f.service.automate();
+    if (sellProducts) {
+      assert.equal(next.data.action, 'sell');
+      assert.equal(next.data.outcome, 'confirmed');
+      assert.equal(next.data.rewards[0].count, '24');
+    }
+    assert.equal(f.products[0].count, sellProducts ? '0' : '3');
+    assert.equal(f.calls.filter(x => x === 'Sell').length, sellProducts ? 1 : 0);
   }
 });

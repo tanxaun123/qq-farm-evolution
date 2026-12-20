@@ -53,6 +53,7 @@ const {
 const { getLevelExpProgress } = require('../config/gameConfig');
 const {
     getAutomation,
+    getFriendBadTarget,
     getPreferredSeed,
     getConfigSnapshot,
     applyConfigSnapshot,
@@ -1398,6 +1399,7 @@ function applyRuntimeConfig(config, syncStatusAfter = false) {
     } catch { /* Configuration application does not depend on its status log. */ }
     const accountId = process.env.FARM_ACCOUNT_ID || '';
 
+    const prevBadTarget = getFriendBadTarget(accountId);
     applyConfigSnapshot(config || {}, {
         persist: false,
         accountId
@@ -1472,10 +1474,12 @@ function applyRuntimeConfig(config, syncStatusAfter = false) {
                 workerScheduler.setTimeoutTask('fertilizer_immediate_after_save', 1000, onTimer_fertilizer_immediate_after_save);
             }
 
-            // 好友捣乱从关变开 → 立即执行
-            const prevBad = !!(prevAuto && prevAuto.friend_bad);
-            const newBad = !!(newAuto && newAuto.friend_bad);
-            if (!prevBad && newBad) {
+            const prevBad = !!(prevAuto?.friend && prevAuto.friend_bad);
+            const newBad = !!(newAuto?.friend && newAuto.friend_bad);
+            const target = getFriendBadTarget(accountId);
+            if (!newBad || (prevBadTarget && !target)) {
+                workerScheduler.clear('friend_bad_immediate');
+            } else if (!prevBad || target !== prevBadTarget) {
                 workerScheduler.setTimeoutTask('friend_bad_immediate', 3000, onTimer_friend_bad_immediate);
             }
 
@@ -1640,6 +1644,10 @@ function onReconnectFailed(info) {
 }
 
 function onWalletNotify(event) {
+    if (event?.type === 'gamepb.paypb.RechargeInfoNotify') {
+        require('../services/bag-reader').recordDiamond(event);
+        return;
+    }
     if (!event?.type?.includes('ItemNotify')) return;
     const changes = require('../services/bag-reader').invalidateWalletNotify(event);
     if (changes?.length && require('../services/qingmei-activity').onBagDelta(changes) === true
@@ -2064,6 +2072,8 @@ async function handleApiCall(msg) {
             case 'getMallCatalog': {
                 // 面板商城目录：60s 缓存 + 在途合并 + 失败冷却（写成功后失效）。
                 const { getMallCatalogForPanel } = require('../services/mall');
+                const bag = require('../services/bag-reader');
+                void bag.refreshDiamond();
                 result = await getMallCatalogForPanel();
                 break;
             }
@@ -2456,15 +2466,23 @@ function syncStatus() {
     const limits = require('../services/friend').getOperationLimits();
     const stats = require('../services/stats').getStats(statusData, userState, connected, limits);
     // Synchronizing a previously missing balance is not a daily earning.
-    if (connected) {
+    if (connected && stats.status) {
         const bag = require('../services/bag-reader');
         const beans = bag.observedGoldBean();
-        const diamonds = bag.observedDiamond();
+        const { amount: diamonds, source, matched, implicit } = bag.diamondDisplay();
         if (diamonds && Number.isSafeInteger(Number(diamonds))) stats.status.diamond = Number(diamonds);
+        else if (!stats.status.diamond) stats.status.diamond = null;
+        stats.status.diamondSource = source || (stats.status.diamond != null ? 'session' : 'unavailable');
+        stats.status.diamondMatched = matched;
+        stats.status.diamondImplicit = implicit;
         if (beans && Number.isSafeInteger(Number(beans))) stats.status.goldBean = Number(beans);
     }
 
     const now = Date.now();
+    // A worker can be restored before stats are initialized. Never send
+    // during checkpoint preparation. The reader coalesces live-session checks.
+    if (connected && loginReady && stats.status && userState.gid)
+        void require('../services/bag-reader').refreshDiamond({ background: true });
     const checks = sharedCheckTimes(now, ranchScheduler);
     const slowdownNow = getBreakerState(now);
     stats.slowdown = slowdownNow.active

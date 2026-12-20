@@ -35,6 +35,14 @@ function fixture(now = commerceTime) {
       state.sends.push({ method, body: Buffer.from(body) });
       if (['GetMallListBySlotType', 'ShopInfo', 'Bag'].includes(method)) { if (state.readGate) await state.readGate; if (state.readError) throw state.readError; }
       const encode = (type, object) => ({ body: type.encode(type.create(object)).finish() });
+      if (method === 'GetRechargeInfo') {
+        assert.equal(service, 'gamepb.paypb.PayService');
+        assert.equal(types.GetRechargeInfoRequest.decode(body).source, 'MallUI');
+        const reply = encode(types.GetRechargeInfoReply, { recharge_infos: state.diamonds });
+        if (state.readGate) await state.readGate;
+        if (state.readError) throw state.readError;
+        return reply;
+      }
       if (method === 'GetMallListBySlotType') {
         const query = types.GetMallListBySlotTypeRequest.decode(body);
         if (query.slot_type === 5 && state.featuredError) throw state.featuredError;
@@ -595,15 +603,161 @@ test('unreadable bean balance cannot borrow an old login balance or suppress oth
 function walletDisplay(f) {
   const s = f.state;
   const source = fs.readFileSync(path.resolve(__dirname, '../src/core/worker.js'), 'utf8');
-  const start = source.indexOf('if (connected) {', source.indexOf('const stats = require(\'../services/stats\').getStats'));
+  const start = source.indexOf('if (connected && stats.status) {', source.indexOf('const stats = require(\'../services/stats\').getStats'));
   assert.ok(start > 0);
   const apply = vm.compileFunction(source.slice(start, source.indexOf('const now = Date.now();', start)), ['connected', 'stats', 'require']);
+  assert.doesNotThrow(() => apply(true, {}, () => { throw new Error('stats not ready'); }));
   return function display(connected = true) {
     const stats = { status: { diamond: Number(s.wallet.diamond) } };
     apply(connected, stats, () => f.reader);
     return stats.status.diamond;
   };
 }
+
+test('mall balance survives ordinary bag reads and is isolated from spending and other sessions', async () => {
+  const f = fixture();
+  const { state, reader } = f;
+  const display = walletDisplay(f);
+  state.wallet.diamond = 0;
+  state.diamonds = [{ balance: 45 }];
+  assert.equal(display(), null);
+  state.connected = false;
+  assert.equal(await reader.refreshDiamond(), '');
+  state.connected = true;
+  assert.deepEqual(await Promise.all([reader.refreshDiamond(), reader.refreshDiamond()]), ['45', '45']);
+  await reader.getBag();
+  assert.equal(await reader.refreshDiamond(), '45');
+  assert.deepEqual(state.sends.map(x => x.method), ['GetRechargeInfo', 'Bag']);
+  assert.equal(display(), 45);
+  assert.equal(reader.diamondDisplay().source, 'mall');
+  assert.equal(state.wallet.diamond, 0);
+  state.epoch++;
+  assert.equal(display(), null);
+  state.diamonds = [{ balance: 0 }];
+  assert.equal(await reader.refreshDiamond(), '0');
+  assert.equal(display(), 0);
+  state.wallet.gid++;
+  assert.equal(display(), null);
+  for (const rows of [[], [{ balance: -1 }], [{ balance: '9007199254740993' }], [{ balance: 4 }, { balance: 3 }]]) {
+    state.epoch++;
+    state.diamonds = rows;
+    assert.equal(await reader.refreshDiamond(), '');
+    assert.equal(display(), null);
+  }
+  assert.equal(f.writes().length, 0);
+});
+
+test('an empty proto3 wallet encodes zero but a missing wallet is unavailable', async () => {
+  const f = fixture();
+  const { reader, state } = f;
+  const display = walletDisplay(f);
+  state.wallet.diamond = 0;
+  state.diamonds = [];
+  const notice = bytes => reader.recordDiamond({ type: 'gamepb.paypb.RechargeInfoNotify', body: Buffer.from(bytes) });
+  const emptyWallet = [10, 0, 18, 6, 77, 97, 108, 108, 85, 73];
+  notice(emptyWallet.slice(2));
+  assert.equal(await reader.refreshDiamond(), '');
+  assert.equal(display(), null);
+  state.epoch++;
+  state.diamonds = [{}];
+  assert.equal(await reader.refreshDiamond(), '0');
+  assert.equal(display(), 0);
+  assert.deepEqual(reader.diamondDisplay(), { amount: '0', source: 'mall', matched: false, implicit: true });
+  notice(emptyWallet);
+  assert.deepEqual(reader.diamondDisplay(), { amount: '0', source: 'notice', matched: true, implicit: true });
+  state.epoch++;
+  let release;
+  state.readGate = new Promise(resolve => { release = resolve; });
+  const pending = reader.refreshDiamond();
+  notice(emptyWallet);
+  assert.equal(reader.diamondDisplay().matched, false);
+  release();
+  await pending;
+  assert.equal(reader.diamondDisplay().matched, true);
+  state.epoch++;
+  state.diamonds = [{ balance: 44 }];
+  assert.equal(await reader.refreshDiamond(), '44');
+  notice([10, 2, 8, 44]);
+  assert.deepEqual(reader.diamondDisplay(), { amount: '44', source: 'notice', matched: true, implicit: false });
+  notice([10, 2, 8, 21]);
+  assert.deepEqual(reader.diamondDisplay(), { amount: '21', source: 'notice', matched: false, implicit: false });
+  assert.equal(state.wallet.diamond, 0);
+  assert.equal(f.writes().length, 0);
+});
+
+test('live decoder delivers each wallet notice once in a standalone worker and through a persistent host', async () => {
+  function consumer(file, name, deps) {
+    const text = fs.readFileSync(path.resolve(__dirname, '../src', file), 'utf8');
+    const start = text.indexOf('function ' + name + '(');
+    const end = text.indexOf('\nfunction ', start + 1);
+    assert.ok(start >= 0 && end > start);
+    return vm.runInNewContext(text.slice(start, end) + '\n' + name, deps);
+  }
+  for (const host of [false, true]) {
+    const { reader, state, writes } = fixture();
+    state.wallet.diamond = 0;
+    state.diamonds = [{}];
+    await reader.refreshDiamond();
+    const networkEvents = new EventEmitter();
+    const payment = 'gamepb.paypb.RechargeInfoNotify';
+    const item = 'gamepb.itempb.ItemNotify';
+    const received = [];
+    const worker = consumer('core/worker.js', 'onWalletNotify', { require: path => path.endsWith('bag-reader') ? reader : { onBagDelta: () => false } });
+    networkEvents.on('raw_notify', event => { received.push(event.type); worker(event); });
+    const relay = (type, body) => networkEvents.emit('raw_notify', { type, body });
+    const notify = consumer('utils/network.js', 'handleNotify', { types: proto.types,
+      sessionTransportHooks: host ? { onRawNotify: relay } : null, networkEvents,
+      ranchSceneControl: null, process: { env: {} }, logWarn() {}, toNum: Number,
+      userState: state.wallet, PASSIVE_NOTIFICATIONS: new Set([payment]) });
+    const send = (type, body) => notify({ body: proto.types.EventMessage.encode({ message_type: type, body }).finish() });
+    send(payment, Buffer.from([10, 0]));
+    assert.equal(reader.diamondDisplay().matched, true);
+    send(payment, proto.types.RechargeInfoNotify.encode({ info: { balance: 301 } }).finish());
+    assert.equal(reader.observedDiamond(), '301');
+    assert.equal(state.wallet.diamond, 0);
+    send(item, proto.types.ItemNotify.encode({ items: [{ item: { id: 1004, count: 8 } }] }).finish());
+    assert.equal(reader.observedDiamond(), '');
+    assert.equal(state.wallet.diamond, 8);
+    assert.deepEqual(received, [payment, payment, item]);
+    assert.equal(writes().length, 0);
+  }
+});
+
+test('a late mall reply cannot overwrite a newer absolute notice, inventory event or player change', async () => {
+  const f = fixture();
+  const { state, reader } = f;
+  const display = walletDisplay(f);
+  const notice = balance => reader.recordDiamond({ type: 'gamepb.paypb.RechargeInfoNotify',
+    body: proto.types.RechargeInfoNotify.encode({ info: { balance } }).finish() });
+  state.wallet.diamond = 0;
+  state.diamonds = [{ balance: 7 }];
+  for (const update of [() => notice(31), () => notice(0), () => state.wallet.gid++, () => state.epoch++]) {
+    state.epoch++;
+    let release;
+    state.readGate = new Promise(resolve => { release = resolve; });
+    const slow = reader.refreshDiamond();
+    update();
+    const before = display();
+    assert.notEqual(before, 7);
+    release();
+    assert.equal(await slow, '');
+    assert.equal(display(), before);
+  }
+  notice(31);
+  assert.equal(reader.diamondDisplay().source, 'notice');
+  assert.equal(display(), 31);
+  reader.recordDiamond({ type: 'gamepb.paypb.RechargeInfoNotify', body: Buffer.from([10, 4]) });
+  assert.equal(display(), 31);
+  reader.invalidateWalletNotify({ type: 'gamepb.itempb.ItemNotify',
+    body: proto.types.ItemNotify.encode({ items: [{ item: { id: 1004, count: 3 } }] }).finish() });
+  assert.equal(display(), null);
+  assert.equal(await reader.refreshDiamond(), '7');
+  state.epoch++;
+  state.readError = new Error('synthetic delay');
+  assert.equal(await reader.refreshDiamond(), '');
+  assert.equal(display(), null);
+  assert.equal(f.writes().length, 0);
+});
 
 test('worker status uses current diamond inventory without granting spending authority', async () => {
   const f = fixture();

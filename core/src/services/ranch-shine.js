@@ -108,16 +108,19 @@ function quota(info, now) {
 }
 
 function placedTime(row) {
+  return row.slot ? placementTime(row) : null;
+}
+
+function placementTime(row) {
   const stamp = Number(row.placed_at_ms);
-  if (!row.slot || !integer(stamp)) return null;
+  if (!integer(stamp)) return null;
   const ms = stamp < 1e11 ? stamp * 1000 : stamp;
   return ms >= Date.UTC(2026, 11, 17, 16) && ms < Date.UTC(2100, 0, 1) ? ms : null;
 }
 
 // Production belongs to one placed ornament. It is neither an inventory
 // balance nor a receipt. An unfamiliar timer must not hide the decoration.
-function displayProduction(row, now) {
-  const start = placedTime(row);
+function displayProduction(row, now, start = placedTime(row)) {
   const bytes = row.production;
   if (!start || !integer(now) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 64) return null;
   try {
@@ -201,17 +204,20 @@ function sceneDisplay(initial, codec) {
   if (!(initial instanceof Uint8Array) || initial.length > 512000) return null;
   try {
     const reader = require('protobufjs/minimal').Reader.create(initial);
-    let block;
+    let display;
     while (reader.pos < reader.len) {
       const tag = reader.uint32();
       if ((tag >>> 3) !== 5) reader.skipType(tag & 7);
       else {
-        if (block || (tag & 7) !== 2) return null;
-        block = reader.bytes();
+        if ((tag & 7) !== 2) return null;
+        const block = reader.bytes();
+        const panel = block.length && codec.decode('Exhibit', block);
+        if (panel?.kind !== 3) continue;
+        if (display) return null;
+        display = panel;
       }
     }
-    const panel = block?.length && codec.decode('Exhibit', block);
-    return panel?.kind === 3 ? panel : null;
+    return display || null;
   } catch {
     return null;
   }
@@ -229,21 +235,118 @@ function fromInventory(item) {
     box: { items: [{ id: item.id, detail: { animals: [animal] } }] } };
 }
 
+// A truncated box can identify the occupant without identifying its colour.
+// Require an explicit slot and placement time and reject contradictory IDs.
+function placedOrnament(row, now) {
+  const items = row.box?.items || [], product = items[0];
+  const animals = product?.detail?.animals || [], animal = animals[0];
+  const item = String(row.item ?? 0) === '0' ? product?.id : row.item;
+  const entry = ornament({ ...row, item }, now);
+  if (entry.known) return entry;
+  const breed = breeds.find(b => adultIds.get(b.animalId) === entry.itemId);
+  const matches = (value, expected) => String(value ?? 0) === '0' || String(value) === expected;
+  if (!breed || !entry.placedAt || entry.placedAt > now + 60000 || items.length > 1 || animals.length > 1
+    || !matches(product?.id, entry.itemId) || !matches(animal?.breed, breed.animalId)
+    || !matches(animal?.cub, breed.itemId)) return null;
+  // Do not borrow colour, effect or score from a similar animal in the bag.
+  const brief = ornament({ ...row, item, box: null }, now);
+  const production = displayProduction(row, now);
+  return { ...brief, name: '闪耀' + breed.name, animalId: breed.animalId, image: cubImage(breed),
+    ...(production && { production }) };
+}
+
+// Counts in the five active colour bonuses describe the current display,
+// not the collection book. Two snapshots describe the same slots, never add them.
+function displayEffects(panels) {
+  let confirmed;
+  for (const panel of panels) {
+    const rows = panel?.effects;
+    if (!rows?.length) continue;
+    const values = new Map();
+    for (const row of rows) {
+      if (!effects[row?.color] || values.has(row.color) || !integer(row.count)
+        || !integer(row.value) || !!row.count !== !!row.value) return { conflict: true };
+      values.set(row.color, { count: row.count, value: row.value });
+    }
+    const active = [...values].filter(([, row]) => row.count).sort(([a], [b]) => a - b);
+    const count = active.reduce((sum, [, row]) => sum + row.count, 0);
+    if (count > 3 || (confirmed && (confirmed.count !== count || active.some(([id, row]) =>
+      confirmed.values.get(id)?.count !== row.count || confirmed.values.get(id)?.value !== row.value))))
+      return { conflict: true };
+    confirmed = { values, count, active };
+  }
+  return confirmed;
+}
+
+function fitsEffects(entries, bonuses) {
+  if (!bonuses) return true;
+  if (bonuses.conflict || entries.length > bonuses.count) return false;
+  const counts = new Map();
+  for (const row of entries) {
+    if (!row.known) continue;
+    const n = (counts.get(row.color) || 0) + 1;
+    if (n > (bonuses.values.get(row.color)?.count || 0)) return false;
+    counts.set(row.color, n);
+  }
+  return true;
+}
+
+// A time and an adult identity need a second placement signal. Never assign
+// a number from row order, or reinterpret an item with a bag UID as placed.
+function unnumberedOrnament(row, now, bonuses) {
+  const product = row.box?.items?.[0];
+  if (uid(row.uid) || uid(product?.uid)) return;
+  const placedAt = placementTime(row);
+  if (!placedAt || placedAt > now + 60000) return;
+  const item = String(row.item ?? 0) === '0' ? product?.id : row.item;
+  const entry = ornament({ ...row, item, slot: 0 }, now);
+  if (!entry.known || !entry.tier || !entry.score) return;
+  const production = displayProduction(row, now, placedAt);
+  if (!production && !bonuses?.values?.get(entry.color)?.count) return;
+  return { ...entry, placedAt, unnumbered: true, ...(production && { production }) };
+}
+
+const placementKey = row => [row.itemId, row.placedAt, row.color, row.tier, row.score].join(':');
+
 // Use the full, current panel for all writes. A scene, inventory or partial
 // list can prove ownership but cannot prove a slot is free or a species missing.
 function readableDisplay(raw, now) {
   const live = exhibit(raw.exhibit, now);
+  const panels = raw.exhibit?.exhibits || [];
+  const current = panels.filter(panel => panel?.kind === 3);
+  const scene = raw.sceneExhibit?.kind === 3 ? raw.sceneExhibit : null;
+  const bonuses = current.length > 1 ? { conflict: true } : displayEffects([...current, scene]);
+  const unnumbered = [new Map(), new Map()];
   const entries = [];
   const byInstance = new Map(), placed = new Map(), stored = new Map();
   let complete = !!live;
-  function include(row, primary) {
-    if (!row || !integer(row.slot) || row.slot > 3) return;
+  function include(row, primary, shinePanel = primary) {
+    if (shinePanel && integer(row?.slot) && (!row.slot || row.slot > 3)) {
+      const extra = unnumberedOrnament(row, now, bonuses);
+      if (extra) {
+        complete = false;
+        const key = placementKey(extra);
+        const source = unnumbered[primary ? 0 : 1];
+        if (!source.get(key)?.production) source.set(key, extra);
+        return;
+      }
+    }
+    if (!row || !integer(row.slot) || row.slot > 3) {
+      if (shinePanel) complete = false;
+      return;
+    }
     const nested = row.box?.items?.[0];
     const id = uid(row.uid) ? String(row.uid) : uid(nested?.uid) ? String(nested.uid) : '';
-    const entry = ornament({ ...row, uid: id }, now);
+    let entry = ornament({ ...row, uid: id }, now);
     if (!entry.known) {
-      if (primary) complete = false;
-      return;
+      if (shinePanel) complete = false;
+      if (!shinePanel || !row.slot) return;
+      entry = placedOrnament({ ...row, uid: id }, now);
+      if (!entry) return;
+    }
+    if (shinePanel && !row.slot && (!id || placementTime(row) || row.production?.length)) {
+      entry.locationUnknown = true;
+      complete = false;
     }
     // A stack without either UID can establish the animal's presence, never
     // its quantity. Prefer the identified copy when the same bag supplies it.
@@ -252,7 +355,23 @@ function readableDisplay(raw, now) {
     const prior = (row.slot && placed.get(row.slot)) || (id && byInstance.get(id))
       || (alike && (!id || !alike.uid) && alike);
     if (prior) {
+      if (row.slot && prior.slot === entry.slot && prior.itemId === entry.itemId
+        && (!prior.uid || !id || prior.uid === id)) {
+        // Preserve the richer fields from the other response for this one
+        // identifiable occupant. A partial list remains ineligible for writes.
+        if (!prior.known && entry.known) {
+          const production = entry.production || prior.production;
+          Object.assign(prior, entry, { uid: entry.uid || prior.uid, placedAt: entry.placedAt || prior.placedAt });
+          if (production) prior.production = production;
+          if (prior.uid) byInstance.set(prior.uid, prior);
+          return;
+        }
+        if (!entry.known && prior.known) return;
+      }
       if (!id && !row.slot) complete = false;
+      if (!shinePanel && !row.slot && prior.locationUnknown && prior.itemId === entry.itemId
+        && prior.color === entry.color && prior.score === entry.score && prior.tier === entry.tier)
+        delete prior.locationUnknown;
       if (id && !prior.uid && !row.slot) {
         prior.uid = id;
         byInstance.set(id, prior);
@@ -268,15 +387,46 @@ function readableDisplay(raw, now) {
     if (entry.slot) placed.set(entry.slot, entry);
     entries.push(entry);
   }
-  const panels = raw.exhibit?.exhibits || [];
-  for (const panel of panels) {
-    for (const row of panel?.pieces || []) include(row, panel.kind === 3);
+  // Incomplete snapshots may list a placed instance as bag stock. Record
+  // occupied slots before stock, so one instance never hides its own slot.
+  for (const placedFirst of [true, false]) {
+    for (const panel of panels) {
+      for (const row of panel?.pieces || [])
+        if (!!row?.slot === placedFirst) include(row, panel.kind === 3);
+    }
+    for (const row of scene?.pieces || [])
+      if (!!row?.slot === placedFirst) include(row, false, true);
   }
-  for (const row of raw.sceneExhibit?.pieces || []) include(row, false);
   for (const item of raw.bag?.physical_items || []) include(fromInventory(item), false);
-  if (complete) return live;
-  if (!entries.length) return null;
-  return { entries, available: [], used: placed.size, limit: 3, effects: [], readOnly: true };
+  const numbered = [...placed.values()];
+  const conflict = !fitsEffects(numbered, bonuses);
+  if (complete && !conflict && (!bonuses || bonuses.count === numbered.length)) return live;
+  // A partial list cannot override a confirmed count. When the two sources
+  // disagree on identities, keep only their common records and the bonuses.
+  const [panelRows, sceneRows] = unnumbered;
+  const others = [];
+  for (const key of new Set([...panelRows.keys(), ...sceneRows.keys()])) {
+    if (panelRows.size && sceneRows.size && !(panelRows.has(key) && sceneRows.has(key))) continue;
+    const extra = panelRows.get(key) || sceneRows.get(key);
+    if (numbered.some(row => row.itemId === extra.itemId && row.placedAt === extra.placedAt)) continue;
+    others.push(extra);
+  }
+  const all = [...numbered, ...others];
+  const matched = all.length <= 3 && fitsEffects(all, bonuses);
+  if (matched) entries.push(...others);
+  const identified = matched ? all.length : numbered.length;
+  const count = conflict ? numbered.length : bonuses?.count ?? identified;
+  const unnamed = count - identified;
+  const active = conflict ? [] : (bonuses?.active || []).map(([id, row]) =>
+    ({ name: effects[id], colorName: colors[id], count: row.count, value: row.value }));
+  const slots = rows => rows.length ? [1, 2, 3].filter(slot =>
+    rows.some(group => group.pieces?.some(piece => piece?.slot === slot))) : null;
+  const slotSources = { panel: slots(current), scene: slots(scene ? [scene] : []) };
+  if (!entries.length && !conflict && !count && !slotSources.panel?.length && !slotSources.scene?.length) return null;
+  const order = row => row.slot || (row.unnumbered ? 4 : 5);
+  entries.sort((a, b) => order(a) - order(b));
+  return { entries, available: [], used: count, limit: 3, effects: active, readOnly: true, slotSources,
+    ...(unnamed && { unnamed }), ...(conflict && { effectConflict: true }) };
 }
 
 function siteStatus(raw, lab, now) {
@@ -310,7 +460,8 @@ function summarize(raw, level, now, balance) {
       missing.push({ name: '金券', count: Number(BigInt(row.tickets) - tickets) });
     return { ...row, image: cubImage(row), source, price: source ? price : null, missing, affordable: !!source && !missing.length };
   });
-  return { unlocked: true, remaining, display, animals, gifts: balance(raw.bag, '300001', now).available };
+  return { unlocked: true, remaining, display, animals, ...(raw.shineCoopCheck && { coopCheck: raw.shineCoopCheck }),
+    gifts: balance(raw.bag, '300001', now).available };
 }
 
 // 来源只由放养回执和实扣库存共同确认。服务端的变异类型保持原值。
@@ -324,6 +475,88 @@ function sceneCub(detail) {
   return breed && breed.animalId === String(detail.animal_id)
     && [0, 2].includes(detail.mutation?.mutation_type ?? 0) ? breed : null;
 }
+// A reduced entry scene can identify the occupants but omit their cub item.
+// When necessary, use the one remaining AllCells read in this same scene.
+// Never join by species alone, or copy an identity between occupants.
+const activeCoops = cells => cells?.facilities?.filter(f => f.module_type === 6 && f.state === 1) || [];
+function needsCoopCheck(cells) {
+  const coops = activeCoops(cells);
+  return !coops.length || coops.some(({ ranch }) => !ranch || !Array.isArray(ranch.animals)
+    || ranch.animals.length !== ranch.animal_count || ranch.animals.some(a =>
+      breeds.some(b => b.animalId === String(a.animal_id)) && !a.mutation?.mutation_type && !sceneCub(a)));
+}
+
+function checkCoops(cells, detail) {
+  const first = activeCoops(cells);
+  const latest = activeCoops(detail);
+  const check = { complete: true, recovered: 0 };
+  const same = (a, b) => String(a) === String(b);
+  // Some compact animal rows omit the redundant enclosing ranch ID.
+  const belongs = (a, id) => same(a.ranch_inst_id ?? 0, 0) || same(a.ranch_inst_id, id);
+  const valid = (ranch, id) => ranch && same(ranch.ranch_inst_id, id) && ranch.husbandry_type === 1
+    && Number.isInteger(ranch.capacity) && ranch.capacity > 0 && Array.isArray(ranch.animals)
+    && ranch.animals.length === ranch.animal_count && ranch.animal_count <= ranch.capacity
+    && new Set(ranch.animals.map(a => a.slot_index)).size === ranch.animal_count
+    && new Set(ranch.animals.map(a => a.animal_inst_id)).size === ranch.animal_count
+    && ranch.animals.every(a => belongs(a, id) && a.slot_index > 0 && a.slot_index <= ranch.capacity
+      && a.animal_inst_id > 0 && uid(a.animal_id) && sceneCub(a) !== null);
+  if (!latest.length || cells.grid_width !== detail.grid_width || cells.grid_height !== detail.grid_height
+    || new Set(latest.map(f => String(f.instance_id))).size !== latest.length
+    || first.some(f => !latest.some(other => same(other.instance_id, f.instance_id))))
+    return { complete: false, recovered: 0 };
+  for (const next of latest) {
+    const id = next.instance_id;
+    const prior = cells.facilities.filter(f => same(f.instance_id, id));
+    const [current] = prior;
+    const old = current?.ranch;
+    const fresh = next.ranch;
+    if (!uid(id) || !valid(fresh, id) || prior.length > 1 || (current && (!first.includes(current)
+      || current.facility_id !== next.facility_id || current.level !== next.level))
+      || (old && (!same(old.ranch_inst_id, id) || old.animal_count !== fresh.animal_count || old.capacity !== fresh.capacity))) {
+      check.complete = false;
+      continue;
+    }
+    const seen = new Set();
+    let changed = false;
+    let recovered = 0;
+    const animals = fresh.animals.map(a => ({ ...a }));
+    for (const a of old?.animals || []) {
+      const b = animals.find(item => item.slot_index === a.slot_index);
+      if (!b || seen.has(a.slot_index) || !belongs(a, id) || b.animal_inst_id !== a.animal_inst_id
+        || !same(b.animal_id, a.animal_id) || (uid(a.grow_ready_at_ms) && uid(b.grow_ready_at_ms)
+          && !same(a.grow_ready_at_ms, b.grow_ready_at_ms))) {
+        changed = true;
+        break;
+      }
+      seen.add(a.slot_index);
+      const previous = sceneCub(a);
+      const before = a.mutation?.mutation_type || 0;
+      const after = b.mutation?.mutation_type || 0;
+      if (previous === null || (before && before !== after) || (previous && after === 1)
+        || (after === 1 && !before)) {
+        changed = true;
+        break;
+      }
+      if (previous && !sceneCub(b)) b.shine_cub_item_id = previous.itemId;
+      if (!previous && before !== 2 && (sceneCub(b) || after === 2)) recovered++;
+    }
+    if (changed) {
+      check.complete = false;
+      continue;
+    }
+    for (const a of animals) {
+      if (!seen.has(a.slot_index) && (sceneCub(a) || a.mutation?.mutation_type === 2)) recovered++;
+    }
+    // Commit an entire matching coop, including its shelf occupancy and timers.
+    const ranch = { ...fresh, animals };
+    if (current) current.ranch = ranch;
+    else cells.facilities.push({ ...next, ranch });
+    check.recovered += recovered;
+  }
+  return check;
+}
+
+
 function markCub(animal, sources, detail) {
   const current = sceneCub(detail);
   if (current === null) animal.shineConflict = true;
@@ -482,7 +715,7 @@ function stockStage(state, breed) {
 // Locked cubs count as owned, but the placement step must never use them.
 function collection(state) {
   const display = state.shine?.display;
-  if (!display || display.readOnly || display.entries.some(row => !row.known)
+  if (state.shine?.coopCheck?.complete === false || !display || display.readOnly || display.entries.some(row => !row.known)
     || state.animals.some(row => row.shineConflict)
     || state.facilities.some(f => (f.active && f.moduleType === 6 && !f.ranch)
       || (f.ranch && f.ranch.animals?.length !== f.ranch.count))) return null;
@@ -556,4 +789,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, sceneCub, openSlots };
+module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, sceneCub, needsCoopCheck, checkCoops, openSlots };
