@@ -81,6 +81,7 @@ function setup() {
         const panel = display();
         result = { exhibits: [f.decor ? f.decor(panel) : panel] };
       }
+      else if (method === 'ClaimDecorRewards') result = f.claim(input, display());
       else if (method === 'ResearchAnimal') {
         if (f.used < 3) { f.used++; f.bag[1008] -= 1000; } else { f.paid++; f.bag[1002] -= 30; }
         const id = { 60002: 67002, 60003: 67003 }[input.animal_id];
@@ -96,12 +97,13 @@ function setup() {
         f.slot = 1;
         result = { exhibits: [display()] };
       } else throw Error(method);
+      if (method === 'GetBag' && f.extraStacks) result.physical_items.push(...f.extraStacks);
       return { body: codec.encode(route.reply, result) };
     },
   };
   f.network = network;
   const file = path.join(dir, String(++serial) + '.json');
-  f.make = () => createRanchService({ network, file: () => file, now: () => f.clock, quoteNow: () => f.clock, canAutomate: () => true });
+  f.make = () => createRanchService({ network, file: () => file, now: () => f.clock, quoteNow: () => f.clock, wallNow: () => f.clock + (f.wallOffset || 0), canAutomate: () => true });
   f.api = f.make();
   return f;
 }
@@ -246,7 +248,25 @@ test('培育所只显示明确拒绝的错误码和限定原因，不泄露传�
   assert.equal(result(await f.api.execute(next.id)).outcome, 'unknown');
 });
 
-test('培育前逐项展示材料缺口，已有闪耀礼包只显示实际可用库存', async () => {
+test('闪耀礼包按背包实存计数，不把无日期库存当作零，也不放宽出售和培育条件', async () => {
+  const f = setup();
+  f.extraStacks = [
+    { id: '300001', count: '2', uid: '81', expire_time: '-62135596800' },
+    { id: '300001', count: '1', uid: '82', is_locked: true },
+    { id: '1008', count: '1000', uid: '83', expire_time: '-62135596800' },
+  ];
+  f.bag[1008] = 0;
+  const state = result(await f.api.getState('shine'));
+  const gifts = state.inventory.filter(row => row.id === '300001');
+  assert.deepEqual(gifts.map(row => [row.count, row.locked, row.canSell]), [['2', false, false], ['1', true, false]]);
+  assert.equal(state.shine.gifts, '3');
+  assert.equal(state.shine.animals[0].affordable, false);
+  assert.deepEqual(state.shine.animals[0].missing, [{ name: '松果', count: 1000 }]);
+  assert.deepEqual(state.giftSlots, []);
+  assert.equal(f.writes.length, 0);
+});
+
+test('培育前逐项展示材料缺口，已有闪耀礼包显示背包总数', async () => {
   const f = setup();
   Object.assign(f.bag, { 1007: 1000, 1008: 760, 300001: 2 });
   const state = result(await f.api.getState('shine'));
@@ -335,7 +355,7 @@ test('摆放凭据同时核对旧装扮、新展示位、品种、色系与原�
   const old = piece(2, '0', 75), picked = piece(0, uid), placed = piece(3, '0');
   const display = exhibit => shine.summarize({ exhibit, cells: { facilities: [{
     instance_id: '11', module_type: 10, facility_id: '8001001', state: 1,
-  }] } }, 26, now, () => ({ available: '0' }));
+  }] } }, 26, now, () => ({ total: '0', available: '0' }));
   const unsorted = view(piece(0, '4', 10), old, piece(0, '3', 95), piece(0, '2', 95));
   const ranked = display(unsorted);
   assert.deepEqual(ranked.display.entries.map(row => row.score), [10, 75, 95, 95]);
@@ -539,7 +559,7 @@ test('装扮按独立展示位读取四小时计数，背包、下一次产出�
     const wire = codec.encode('ExhibitReply', { exhibits: [{ kind: 3, pieces }] });
     const exhibit = codec.decode('ExhibitReply', wire);
     return shine.summarize({ exhibit, cells: { facilities: [{ instance_id: '11', module_type: 10,
-      facility_id: '8001001', state: 1 }] } }, 26, at, () => ({ available: '0' }));
+      facility_id: '8001001', state: 1 }] } }, 26, at, () => ({ total: '0', available: '0' }));
   }
   const seen = summary(now, piece(1, timer(0)), piece(2, timer(1)), piece(0, timer(1)));
   assert.deepEqual(seen.display.entries[0].production, { count: 0, nextAt: now + 16000, intervalMs: fourHours });
@@ -578,7 +598,7 @@ test('次数耗尽时从装扮和背包独立找回现有成体，冲突数据�
     const raw = { exhibit: exhibits && { exhibits }, sceneExhibit, bag: { physical_items },
       cells: { facilities: [{ instance_id: '11', module_type: 10, facility_id: '8001001', state: 1 }] },
       lab: { quotas: [{ pine_used: 3, pine_max: 3, coupon_used: 3, coupon_max: 3, reset_at: now + 70000 }] } };
-    const data = shine.summarize(raw, 32, now, () => ({ available: '0' }));
+    const data = shine.summarize(raw, 32, now, () => ({ total: '0', available: '0' }));
     assert.equal(data.remaining.pine + data.remaining.coupons, 0);
     return { shine: data, facilities: [], cubs: [], animals: [] };
   };
@@ -590,14 +610,14 @@ test('次数耗尽时从装扮和背包独立找回现有成体，冲突数据�
   for (const args of [
     [[panel(placed, wrong)]], [[{ ...panel(placed), kind: 1 }]], [null, [adult, egg]],
     [[panel(placed, placed)]], [[panel()], [adult]], [[panel({ ...held, uid: '0' })], [adult]],
-    [[panel(placed), panel(placed)]], [[panel(held, held)]], [[panel(placed, piece('42', 4))]],
+    [[panel(placed), panel(placed)]], [[panel(held, held)]], [[panel(placed, piece('42', 0x80000000))]],
     [[panel(placed), panel(wrong)]], [[panel()], [], panel(placed)], [undefined, [], panel(placed)],
     [[panel(piece('0'))]], [[panel(piece('0'))], [adult]], [[panel(piece('0'))], [], panel(piece('0'))],
   ]) {
     const snapshot = state(...args);
     const view = snapshot.shine.display;
     assert.ok(view?.readOnly);
-    assert.equal(view.entries.filter(x => x.name === '闪耀鸭' && x.score === 86 && x.slot < 4).length, 1);
+    assert.equal(view.entries.filter(x => x.name === '闪耀鸭' && x.score === 86).length, 1);
     assert.deepEqual(view.available, []);
     assert.equal(shine.collection(snapshot), null);
     assert.throws(() => shine.prepare({ action: 'displayShine' }, { uid }, snapshot, null,
@@ -1017,7 +1037,7 @@ test('装扮位简报必须有摆放凭据和成体编号，缺位、越界、�
   for (const piece of [
     { slot: 2, item: '2060004' },
     ...['1060002', '67002', '2060001', '2060099'].map(item => ({ item, slot: 1, placed_at_ms: String(now - 60000) })),
-    ...[0, 4].map(slot => ({ slot, item: '2060002', placed_at_ms: String(now - 60000) })),
+    ...[0, -1].map(slot => ({ slot, item: '2060002', placed_at_ms: String(now - 60000) })),
   ]) {
     const f = setup();
     f.decor = panel => ({ ...panel, pieces: [piece] });
@@ -1238,7 +1258,7 @@ function sampledDisplay(primary, scene) {
     ...(primary && { exhibit: wire('ExhibitReply', { exhibits: [{ kind: 3, ...primary }] }) }),
     ...(scene && { sceneExhibit: wire('Exhibit', { kind: 3, ...scene }) }),
   };
-  return shine.summarize(raw, 32, now, () => ({ available: '0' }));
+  return shine.summarize(raw, 32, now, () => ({ total: '0', available: '0' }));
 }
 
 test('三件库存与三件正在加成的装扮分开统计，缺少位号不能推断品种或自动补齐', () => {
@@ -1267,7 +1287,7 @@ test('三件库存与三件正在加成的装扮分开统计，缺少位号不�
   }
 });
 
-test('摆放成体有时间和对应加成或产出时，即使位号不在一至三也保留独立的展示记录', () => {
+test('展示编号可超过容量，真正缺少编号的成体单独保留记录', () => {
   const full = Buffer.from([8, 2, 16, 2, 32, 192, 112]);
   const pieces = [looseAdult(2, 2, 72), looseAdult(3, 3, 82, 8), looseAdult(5, 2, 92, 12)];
   pieces[0].production = full;
@@ -1278,10 +1298,12 @@ test('摆放成体有时间和对应加成或产出时，即使位号不在一�
   assert.equal(view.entries.length, 4);
   assert.equal(view.readOnly, true);
   assert.equal(view.unnamed || 0, 0);
-  assert.deepEqual(view.slotSources, { panel: [], scene: [] });
-  const current = view.entries.filter(row => row.unnumbered);
+  assert.deepEqual(view.slotSources, { panel: [8, 12], scene: [8, 12] });
+  assert.deepEqual(view.entries.filter(row => row.unnumbered).map(row => row.name), ['闪耀鸭']);
+  const current = view.entries.filter(row => row.slot || row.unnumbered);
   assert.deepEqual(current.map(row => row.name).sort(), ['闪耀火鸡', '闪耀鸭', '闪耀鹅'].sort());
-  assert.ok(current.every(row => !row.slot && row.placedAt > 0));
+  assert.deepEqual(current.map(row => row.slot), [8, 12, 0]);
+  assert.ok(current.every(row => row.placedAt > 0));
   assert.equal(current.find(row => row.name === '闪耀鸭').production.count, 2);
   const solo = sampledDisplay({ pieces: [pieces[0]] }).display;
   assert.equal(solo.used, 1);
@@ -1385,5 +1407,379 @@ test('无位号的两份回包时间或品种相互矛盾时，只显示双方�
     assert.equal(view.readOnly, true);
     assert.equal(view.effects[0].count, 1);
     assert.deepEqual(view.entries, []);
+  }
+});
+
+function giftFixture(stock = [2], next = 0) {
+  const f = setup();
+  f.stock = stock.slice();
+  f.offset = 0;
+  f.decor = (panel) => {
+    panel.pieces = f.stock.map((count, i) => {
+      const piece = structuredClone(panel.pieces[0]);
+      const data = require('protobufjs/minimal').Writer.create();
+      if (count) data.uint32(8).uint32(count);
+      data.uint32(16).uint32(2);
+      if (count < 2) data.uint32(24).uint64(next || f.clock + 14400000);
+      data.uint32(32).uint32(14400);
+      return { ...piece, slot: f.ids?.[i] ?? i + 1, uid: '0', placed_at_ms: String(now - 36000000 + f.offset + i), production: data.finish() };
+    });
+    if (f.mutate) f.mutate(panel.pieces);
+    return panel;
+  };
+  f.claim = ({ slots }, panel) => {
+    assert.equal(slots.length, 1);
+    const [slot] = slots;
+    const index = f.ids ? f.ids.indexOf(slot) : slot - 1;
+    assert.ok(index >= 0 && index < f.stock.length);
+    const count = f.stock[index];
+    f.stock[index] = 0;
+    f.bag[300001] = (f.bag[300001] || 0) + count;
+    const receipt = { rewards: [{ id: '300001', count: String(count) }], changes: [f.decor(panel)], collected: [{ slot, count }] };
+    if (f.alter) f.alter(receipt);
+    return receipt;
+  };
+  return f;
+}
+const autoGifts = { enabled: true, harvest: true, produce: false, clean: false, tasks: false, shineDisplay: false,
+  shineResearch: false, albumRewards: false, mallGift: false };
+
+test('闪耀礼包按展示位单独领取，确认位号、产出、奖励和牧场背包，原单不会重放', async () => {
+  const f = giftFixture([1, 2, 2]);
+  f.bag[300001] = 3;
+  const view = result(await f.api.getState('shine'));
+  assert.deepEqual(view.giftSlots.map(x => [x.slot, x.count]), [[2, 2], [3, 2], [1, 1]]);
+  const q = result(await f.api.prepare('claimShineGift', { slot: 2 }));
+  assert.deepEqual(q.costItems, []);
+  assert.deepEqual(q.expectedRewards.map(x => [x.id, x.count, x.name]), [['300001', '2', '闪耀礼包']]);
+  assert.deepEqual(q.gift, view.giftSlots[0]);
+  assert.deepEqual([...codec.encode('ShineGiftQuery', { slots: [2] })], [10, 1, 2]);
+  const op = result(await f.api.execute(q.id));
+  assert.equal(op.outcome, 'confirmed', op.message);
+  assert.equal(op.completed, 1);
+  assert.deepEqual(op.rewards.map(x => [x.id, x.count]), [['300001', '2']]);
+  assert.deepEqual(f.stock, [1, 0, 2]);
+  assert.equal(op.snapshot.shine.gifts, '5');
+  assert.equal(op.snapshot.shine.display.entries[1].production.count, 0);
+  assert.equal(result(await f.api.getState('shine')).shine.gifts, '5');
+  await f.make().execute(q.id);
+  assert.deepEqual(f.writes, [{ method: 'ClaimDecorRewards', input: { slots: [2] } }]);
+  assert.ok(f.sceneCosts.every(x => x.used <= x.allowed), JSON.stringify(f.sceneCosts));
+});
+
+test('闪耀礼包跟随自动收获，先领满产再领其余，保留在背包，不依赖培育与放置开关', async () => {
+  const f = giftFixture([1, 2]);
+  result(await f.api.setAutomation({ ...autoGifts, harvest: false }));
+  for (let k = 0; k < 4; k++) { await f.api.automate(); f.clock += 4000; }
+  assert.deepEqual(f.writes, []);
+  result(await f.api.setAutomation(autoGifts));
+  for (let k = 0; k < 8; k++) { await f.api.automate(); f.clock += 4000; }
+  assert.deepEqual(f.writes.map(row => [row.method, row.input.slots]), [['ClaimDecorRewards', [2]], ['ClaimDecorRewards', [1]]]);
+  assert.equal(f.bag[300001], 3);
+  assert.equal(f.bag[1007], 9000);
+  assert.ok(f.sceneCosts.every(x => x.used <= x.allowed), JSON.stringify(f.sceneCosts));
+});
+
+test('闪耀礼包不按列表顺序猜位号，空位、未解锁、临界点、重复位、未知来源和额外参数都不发送', async () => {
+  const bad = [
+    f => { f.closed = true; }, f => { f.bag[1102] = 0; }, f => { f.stock[0] = 0; },
+    f => { f.mutate = rows => { rows[0].slot = 0; }; },
+    f => { f.mutate = rows => { rows.push(rows[0]); }; },
+    f => { f.mutate = rows => { rows[0].item = '2060005'; }; },
+    f => { f.mutate = rows => { rows[0].production = Buffer.from([8, 128]); }; },
+    f => { f.mutate = rows => { delete rows[0].placed_at_ms; }; },
+  ];
+  for (const change of bad) {
+    const f = giftFixture();
+    change(f);
+    assert.equal((await f.api.prepare('claimShineGift', { slot: 1 })).ok, false);
+    assert.equal(f.writes.length, 0);
+  }
+  const late = giftFixture([1], now + 1000);
+  assert.equal((await late.api.prepare('claimShineGift', { slot: 1 })).ok, false);
+  const f = giftFixture();
+  for (const input of [{}, { slot: 0 }, { slot: '1' }, { slot: 1, count: 9 }, { slot: [1] }, { slot: 1, all: true }])
+    assert.equal((await f.api.prepare('claimShineGift', input)).ok, false);
+  assert.equal(f.writes.length, 0);
+});
+
+test('闪耀礼包确认前已换装扮或产出变化时原单失效，手动预览期间自动收获不能抢领', async () => {
+  for (const update of [f => { f.offset++; }, f => { f.stock[0] = 1; }, f => { f.stock[0] = 0; }]) {
+    const f = giftFixture();
+    result(await f.api.setAutomation(autoGifts));
+    const q = result(await f.api.prepare('claimShineGift', { slot: 1 }));
+    for (let i = 0; i < 4; i++) { await f.api.automate(); f.clock += 2000; }
+    update(f);
+    assert.equal((await f.api.execute(q.id)).ok, false);
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test('闪耀礼包回执缺位、错位、伪造数量、库存未增和位号重复均不能记成到账', async () => {
+  for (const alter of [
+    (_, reply) => { delete reply.collected; }, (_, reply) => { reply.collected[0].slot = 2; },
+    (_, reply) => { reply.collected[0].count = 1; }, (_, reply) => { reply.rewards[0].id = '300002'; },
+    (_, reply) => { reply.rewards[0].count = '1'; }, (_, reply) => { reply.collected.push(reply.collected[0]); },
+    (_, reply) => { reply.changes = []; }, (_, reply) => { reply.changes[0].pieces[0].slot = 2; },
+    (f) => { f.stock[0] = 2; }, (f) => { f.bag[300001] = 0; },
+  ]) {
+    const f = giftFixture();
+    f.alter = reply => alter(f, reply);
+    const q = result(await f.api.prepare('claimShineGift', { slot: 1 }));
+    const op = result(await f.api.execute(q.id));
+    assert.equal(op.outcome, 'unknown');
+    assert.equal(op.completed, 0);
+    assert.equal(op.rewards?.length || 0, 0);
+    await f.make().execute(q.id);
+    assert.equal(f.writes.length, 1);
+  }
+});
+
+test('动物页进场时展示位产出可用于一键收获，提交前以新面板与当前场景共同核对', async () => {
+  for (const changed of [false, true]) {
+    const f = giftFixture();
+    const scene = () => {
+      const piece = displayPiece(1);
+      const panel = f.decor({ kind: 3, pieces: [piece] });
+      if (changed) panel.pieces[0].placed_at_ms = String(now - 120000);
+      return displayScene(panel);
+    };
+    const original = f.network.withRanchScene;
+    f.network.withRanchScene = (fn, options) => original(ctx => fn({ ...ctx, initial: scene() }), options);
+    const snapshot = result(await f.api.getState('animals'));
+    assert.deepEqual(snapshot.giftSlots.map(g => [g.slot, g.count]), [[1, 2]]);
+    const q = await f.api.prepare('claimShineGift', { slot: 1 });
+    assert.equal(q.ok, !changed);
+    if (!changed) assert.equal(result(await f.api.execute(q.data.id)).outcome, 'confirmed');
+    assert.equal(f.writes.length, changed ? 0 : 1);
+  }
+});
+
+test('闪耀礼包领取回执丢失且展示位未变，重启后保留原位防重，其他位继续领取', async () => {
+  const f = giftFixture([2, 2]);
+  result(await f.api.setAutomation(autoGifts));
+  f.error = new Error('timeout');
+  for (let i = 0; i < 5 && !f.writes.length; i++) { await f.api.automate(); f.clock += 31000; }
+  assert.deepEqual(f.writes.map(x => x.input.slots), [[1]]);
+  f.api = f.make();
+  delete f.error;
+  for (let i = 0; i < 9; i++) { f.clock += 68000; await f.api.automate(); }
+  assert.deepEqual(f.writes.map(x => x.input.slots), [[1], [2]]);
+  assert.equal((await f.api.prepare('claimShineGift', { slot: 1 })).ok, false);
+  assert.equal(f.bag[300001], 2);
+  f.stock[0] = 0;
+  result(await f.api.getState('shine'));
+  f.stock[0] = 2;
+  const newQuote = result(await f.api.prepare('claimShineGift', { slot: 1 }));
+  assert.equal(result(await f.api.execute(newQuote.id)).outcome, 'confirmed');
+  assert.equal(f.bag[300001], 4);
+});
+
+test('闪耀礼包单独收入口袋，自动出售不会把未开启礼包当成货架商品', async () => {
+  const f = giftFixture();
+  const q = result(await f.api.prepare('claimShineGift', { slot: 1 }));
+  const op = result(await f.api.execute(q.id));
+  const gift = op.snapshot.inventory.find(x => x.id === '300001');
+  assert.equal(gift.name, '闪耀礼包');
+  assert.equal(gift.count, '2');
+  assert.equal(gift.canSell, false);
+  assert.deepEqual(model.automaticSaleItems(op.snapshot, false), []);
+});
+
+test('动物页进场缺少装扮时从面板补齐闪耀礼包，附加读取失败不影响普通动物和库存', async () => {
+  const f = giftFixture();
+  const first = result(await f.api.getState('animals'));
+  assert.deepEqual(first.giftSlots.map(row => [row.slot, row.count]), [[1, 2]]);
+  f.malformedDecor = true;
+  const fallback = result(await f.api.getState('animals'));
+  assert.equal(fallback.giftSlots, undefined);
+  assert.deepEqual(fallback.inventory, first.inventory);
+  assert.deepEqual(fallback.animals, first.animals);
+  assert.ok(f.sceneCosts.every(x => x.used <= x.allowed), JSON.stringify(f.sceneCosts));
+  assert.equal(f.writes.length, 0);
+});
+
+test('闪耀礼包附加读取只在进场前额度不足时降级，进场后预算变化不重进', async () => {
+  for (const before of [true, false]) {
+    const f = giftFixture();
+    const reserved = [];
+    const original = f.network.withRanchScene;
+    const deny = () => { throw Object.assign(new Error('budget'), { code: 'RANCH_BUDGET_BUSY' }); };
+    f.network.withRanchScene = (fn, limits) => {
+      reserved.push(limits.maxCalls);
+      if (before && limits.maxCalls > 5) deny();
+      return original(async ctx => {
+        const response = await fn(ctx);
+        if (!before) deny();
+        return response;
+      }, limits);
+    };
+    const view = await f.api.getState('animals');
+    assert.equal(view.ok, before);
+    if (before) assert.equal(view.data.giftSlots, undefined);
+    assert.deepEqual(reserved, before ? [6, 5] : [6]);
+    assert.ok(f.sceneCosts.every(x => x.used <= x.allowed));
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test('换过装扮后用非连续编号逐个领取，三只上限与编号大小无关，满产优先', async () => {
+  const f = giftFixture([1, 2, 2]);
+  f.ids = [257, 12, 4];
+  f.wallOffset = 2300;
+  result(await f.api.setAutomation({ ...autoGifts, clean: true, produce: true, tasks: true }));
+  const state = result(await f.api.getState('shine'));
+  assert.equal(state.shine.display.used, 3);
+  assert.equal(state.shine.display.limit, 3);
+  assert.deepEqual(state.giftSlots.map(x => x.slot), [4, 12, 257]);
+  assert.equal(state.shine.display.readOnly, undefined);
+  for (const slot of [4, 12, 257]) {
+    const check = f.api.schedule().farmAt - f.wallOffset;
+    assert.ok(check >= f.clock && check <= f.clock + 2500);
+    f.clock = check;
+    const op = result(await f.api.automate());
+    assert.equal(op.outcome, 'confirmed', op.message);
+    assert.deepEqual(f.writes.at(-1).input.slots, [slot]);
+  }
+  assert.deepEqual(f.stock, [0, 0, 0]);
+  assert.equal(f.bag[300001], 5);
+  assert.equal(f.api.schedule().farmAt, f.clock + 14400000 + 500 + f.wallOffset);
+  assert.equal(f.writes.length, 3);
+  assert.ok(f.sceneCosts.every(x => x.used <= x.allowed));
+});
+
+test('自动收获在展示产出到点独立唤醒，普通巡查保留时间，关闭和换连接不沿用', async () => {
+  const end = now + 2640000;
+  const f = giftFixture([0], end);
+  f.ids = [7];
+  f.wallOffset = -25000;
+  result(await f.api.setAutomation(autoGifts));
+  result(await f.api.getState('shine'));
+  const due = end + f.wallOffset + 500;
+  assert.equal(f.api.schedule().farmAt, due);
+  f.clock += 50000;
+  await f.api.automate();
+  assert.equal(f.api.schedule().farmAt, due);
+  assert.deepEqual(f.writes, []);
+  result(await f.api.setAutomation({ ...autoGifts, harvest: false }));
+  assert.equal(f.api.schedule().farmAt, Infinity);
+  result(await f.api.setAutomation(autoGifts));
+  assert.equal(f.api.schedule().farmAt, due);
+  f.clock = end + 500;
+  f.stock[0] = 2;
+  f.mutate = rows => {
+    if (!f.stock[0]) rows[0].production = require('protobufjs/minimal').Writer.create()
+      .uint32(16).uint32(2).uint32(24).uint64(f.clock + 14400000).uint32(32).uint32(14400000).finish();
+  };
+  assert.equal(result(await f.api.automate()).outcome, 'confirmed');
+  assert.deepEqual(f.writes.map(w => w.input.slots), [[7]]);
+  assert.equal(f.bag[300001], 2);
+  assert.equal(f.api.schedule().farmAt, f.clock + f.wallOffset + 14400500);
+  f.network.getWs = () => f.network;
+  assert.equal(f.api.schedule().farmAt, Infinity);
+});
+
+test('展示位自动领取尊重手动确认和请求预算，回读失败不空转', async () => {
+  const f = giftFixture([2]);
+  f.ids = [1001];
+  result(await f.api.setAutomation(autoGifts));
+  result(await f.api.getState('shine'));
+  const q = result(await f.api.prepare('claimShineGift', { slot: 1001 }));
+  assert.equal(f.api.schedule().farmAt, q.expiresAt);
+  await f.api.automate();
+  assert.equal(f.writes.length, 0);
+  f.clock = q.expiresAt + 1;
+  const original = f.network.withRanchScene;
+  f.network.withRanchScene = () => { throw Object.assign(new Error('budget'), { code: 'RANCH_BUDGET_BUSY' }); };
+  assert.equal((await f.api.automate()).ok, false);
+  assert.ok(f.api.schedule().farmAt > f.clock);
+  f.clock = f.api.schedule().farmAt;
+  f.network.withRanchScene = original;
+  f.malformedDecor = true;
+  assert.equal((await f.api.automate()).ok, false);
+  assert.ok(f.api.schedule().farmAt >= f.clock + 30000);
+  f.clock = f.api.schedule().farmAt;
+  delete f.malformedDecor;
+  assert.equal(result(await f.api.automate()).outcome, 'confirmed');
+  assert.deepEqual(f.writes.map(w => w.input.slots), [[1001]]);
+});
+
+test('四只或重复编号拒绝领取，编号为零、负数和缺失时不按列表位置发请求', async () => {
+  for (const ids of [[4, 5, 6, 7], [9, 9], [0], [-1]]) {
+    const f = giftFixture(ids.map(() => 2));
+    f.ids = ids;
+    result(await f.api.setAutomation(autoGifts));
+    const state = result(await f.api.getState('shine'));
+    assert.deepEqual(state.giftSlots, []);
+    assert.ok(!state.shine.display || state.shine.display.readOnly);
+    await f.api.automate();
+    assert.equal((await f.api.prepare('claimShineGift', { slot: ids[0] })).ok, false);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('不同装扮的领取回执不能互认，非连续编号按编号核实，与面板顺序无关', async () => {
+  const f = giftFixture([2, 2]);
+  f.ids = [65536, 13];
+  f.mutate = pieces => pieces.reverse();
+  f.alter = receipt => { receipt.collected[0].slot = 13; };
+  const q = result(await f.api.prepare('claimShineGift', { slot: 65536 }));
+  assert.equal(result(await f.api.execute(q.id)).outcome, 'unknown');
+  await f.make().execute(q.id);
+  assert.deepEqual(f.writes.map(x => x.input.slots), [[65536]]);
+});
+
+test('牧场定时器静默期间不抢领，恢复后不依靠动物巡查也能连续收完三只', async () => {
+  const f = giftFixture([2, 2, 2]);
+  f.ids = [891, 13, 21];
+  result(await f.api.setAutomation(autoGifts));
+  result(await f.api.getState('shine'));
+  const resumeAt = now + 5400000;
+  let arm;
+  let priority = true;
+  const clock = require('../src/services/ranch-scheduler').createRanchScheduler({
+    read: f.api.schedule, ready: () => true, now: () => f.clock, run: f.api.automate,
+    pauseMs: () => Math.max(0, resumeAt - f.clock), retryMs: () => 6000,
+    arm: delay => { arm = f.clock + delay; }, cancel: () => { arm = null; },
+    farmStrikeDue: () => priority, onError: assert.fail,
+  });
+  clock.start();
+  assert.equal(arm, resumeAt);
+  f.clock += 5000;
+  await clock.tick();
+  assert.equal(arm, resumeAt);
+  f.clock = resumeAt;
+  await clock.tick();
+  assert.equal(arm, f.clock + 6000);
+  assert.equal(f.writes.length, 0);
+  priority = false;
+  clock.farmTurnEnded();
+  for (const slot of [13, 21, 891]) {
+    assert.ok(arm > f.clock && arm <= f.clock + 2500);
+    f.clock = arm;
+    await clock.tick();
+    assert.deepEqual(f.writes.at(-1).input.slots, [slot]);
+  }
+  assert.equal(f.writes.length, 3);
+  assert.equal(f.bag[300001], 6);
+  assert.equal(arm, f.clock + 14400500);
+  clock.stop();
+});
+
+test('高编号展示位同样检查场景和面板的身份、时间与产出，冲突不写入', async () => {
+  for (const change of ['slot', 'placed_at_ms', 'production']) {
+    const f = giftFixture([2]);
+    f.ids = [44];
+    const original = f.network.withRanchScene;
+    const initial = displayScene({ kind: 3, pieces: [{ ...looseAdult(2, 2, 80, 44),
+      placed_at_ms: String(now - 36000000), production: Buffer.from([8, 2, 16, 2, 32, 192, 112]),
+      [change]: { slot: 45, placed_at_ms: String(now - 36000010), production: Buffer.alloc(0) }[change],
+    }] });
+    f.network.withRanchScene = (fn, options) => original(ctx => fn({ ...ctx, initial }), options);
+    result(await f.api.setAutomation(autoGifts));
+    const state = result(await f.api.getState('shine'));
+    assert.deepEqual(state.giftSlots, []);
+    assert.equal((await f.api.prepare('claimShineGift', { slot: 44 })).ok, false);
+    assert.equal(f.writes.length, 0);
   }
 });

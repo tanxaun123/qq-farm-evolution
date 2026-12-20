@@ -2373,6 +2373,25 @@ test('在养和入库分开，次数耗尽、窝舍满与部分装扮均不隐�
   assert.match(text(), /已入库≥3已放置—装扮不计入在养数量/);
   assert.equal(button(f.root, '开始生产 × 1'), undefined);
   assert.equal(button(f.root, '放置装扮'), undefined);
+  Object.assign(f.store.state.animals[0], {
+    stage: 3, producing: true, grassBlocked: true, canProduce: false, produceCount: 1, maxProduceCount: 2,
+  });
+  f.store.state.grass = '0';
+  f.store.state.facilities.push({ id: '12', name: '牧草机', active: true, moduleType: 8, feed: { count: 46, remainingSec: '13215' } });
+  await h.flush();
+  assert.match(text(), /生产期·牧草受限.*生产1\/2/);
+  assert.match(text(), /牧草机余量46份.*背包0份/);
+  assert.ok(button(f.root, '查看供草设置'));
+  assert.doesNotMatch(text(), /动物已停止|牧草机已空|补种中/);
+  f.store.state.facilities[1].feed.count = 0;
+  await h.flush();
+  assert.match(text(), /牧草机余量0份/);
+  f.store.state.facilities[1].feed = null;
+  await h.flush();
+  assert.doesNotMatch(text(), /牧草机余量0份/);
+  f.store.state.animals[0].grassBlocked = false;
+  await h.flush();
+  assert.equal(button(f.root, '查看供草设置'), undefined);
   f.store.state.animals[0].shineConflict = true;
   await h.flush();
   assert.match(text(), /在养闪耀—.*窝舍记录不完整/);
@@ -2615,4 +2634,199 @@ test('出售明细区分同名的闪耀与普通产物，确认前可核对来�
   assert.equal(f.posts.at(-1).body.input.uid, '501');
   assert.match(h.textOf(f.root), /小兔崽（来自闪耀兔子） × 3/);
   assert.equal(f.posts.filter(post => post.url.endsWith('/operate')).length, 0);
+});
+
+function harvestPanel(withAnimals = true, revise = () => {}) {
+  const pending = [{ slot: 2, identity: '2:duck', count: 2, nextAt: null }, { slot: 1, identity: '1:turkey', count: 1, nextAt: 1797900000000 }];
+  const f = fixture({ harvest: true }, { ...state(), animals: withAnimals ? [{ id: 7, ranchId: '11', canHarvest: true }] : [], giftSlots: pending });
+  let current;
+  f.prepare(() => {
+    const { action, input } = f.posts.at(-1).body;
+    const gift = pending.find(row => row.slot === input.slot);
+    const q = { id: gift ? `free-${gift.slot}` : 'ordinary', action, gift: gift && { ...gift }, label: gift ? '领取闪耀礼包' : '收获动物', count: 1,
+      costItems: [], expectedRewards: gift ? [{ id: '300001', name: '闪耀礼包', count: String(gift.count) }] : [], validForMs: 60000 };
+    revise(q);
+    current = q;
+    return { data: { ok: true, data: q } };
+  });
+  f.operate(() => ({ data: { ok: true, data: { id: current.id, action: current.action, outcome: 'confirmed',
+    completed: 1, rewards: current.expectedRewards, snapshot: state() } } }));
+  f.operations = () => f.posts.filter(row => row.url.endsWith('/operate')).map(row => row.body.quoteId);
+  return f;
+}
+
+test('一键收获同一确认单包含闪耀礼包，普通收获和多个展示位各操作一次，只有礼包也可领', async () => {
+  for (const ordinary of [true, false]) {
+    const f = harvestPanel(ordinary);
+    await h.flush();
+    const collect = button(f.root, '一键收获');
+    assert.equal(collect.props.disabled, false);
+    h.click(collect);
+    await h.flush();
+    assert.deepEqual(f.operations(), []);
+    assert.match(h.textOf(f.root), /1 号位闪耀礼包 × 1/);
+    h.click(button(f.root, '确认执行'));
+    await h.flush();
+    assert.deepEqual(f.operations(), [...(ordinary ? ['ordinary'] : []), 'free-2', 'free-1']);
+    assert.equal(f.store.operating, false);
+    assert.equal(f.store.quote, null);
+  }
+});
+
+test('一键收获的闪耀礼包批次有变化或出现费用时撤销子单，已经确认的货架不重发', async () => {
+  for (const change of [
+    q => { q.gift.count = 1; }, q => { q.gift.identity = '2:goose'; },
+    q => { q.expectedRewards[0].count = '1'; }, q => { q.costItems = [{ id: '1002', count: '1' }]; },
+    q => { q.gift.slot = 3; }, q => { q.action = 'sell'; },
+  ]) {
+    const f = harvestPanel(true, (q) => { if (q.gift) change(q); });
+    await h.flush();
+    h.click(button(f.root, '一键收获'));
+    await h.flush();
+    assert.equal(await f.store.execute(), false);
+    assert.deepEqual(f.operations(), ['ordinary']);
+    assert.deepEqual(f.posts.filter(x => x.url.endsWith('/cancel')).map(x => x.body.quoteId), ['free-2']);
+    assert.match(f.store.error, /停止领取/);
+    assert.equal(f.store.result.id, 'ordinary');
+    assert.equal(f.store.operating, false);
+  }
+});
+
+test('一键收获闪耀礼包中途切号、场景未恢复、回执丢失或确认过期时不再领其他位', async () => {
+  for (const alternative of ['switch', 'lost', 'expired', 'replayed', 'session']) {
+    const f = harvestPanel();
+    await h.flush();
+    h.click(button(f.root, '一键收获'));
+    await h.flush();
+    const initial = f.store.quote;
+    f.operate(() => {
+      if (alternative === 'switch') f.mount('account-b');
+      if (alternative === 'lost') throw new Error('timeout');
+      if (alternative === 'expired') initial.deadline = -1;
+      return { data: { ok: true, data: { id: 'ordinary', action: 'harvest', outcome: 'confirmed',
+        sceneRecoveryRequired: alternative === 'session', replayed: alternative === 'replayed', snapshot: state() } } };
+    });
+    assert.equal(await f.store.execute(), false, alternative);
+    await h.flush();
+    assert.deepEqual(f.operations(), ['ordinary'], alternative);
+    assert.equal(f.posts.filter(row => row.url.endsWith('/prepare')).length, 1, alternative);
+  }
+});
+
+test('从闪耀展示位手动领取只预览选中位，不碰另一位和普通动物', async () => {
+  const f = harvestPanel();
+  await h.flush();
+  f.store.state.shine = { unlocked: true, animals: [], gifts: '3', display: { available: [], used: 2, limit: 3, effects: [],
+    entries: f.store.state.giftSlots.map(gift => ({ slot: gift.slot, known: true, name: '闪耀鸭', score: 100,
+      production: { count: gift.count, nextAt: null, intervalMs: 14400000 } })) } };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text, /背包内的闪耀礼包×3/);
+  assert.match(text, /展示位待领3个/);
+  h.click(button(f.root, '领取闪耀礼包 × 1'));
+  await h.flush();
+  assert.deepEqual(f.operations(), []);
+  assert.deepEqual(f.posts.at(-1).body, { action: 'claimShineGift', input: { slot: 1 } });
+  await f.store.execute();
+  assert.deepEqual(f.operations(), ['free-1']);
+});
+
+test('缺少数量的旧确认单不显示 NaN，包含闪耀礼包时区分礼包个数和展示位', async () => {
+  const f = harvestPanel();
+  await h.flush();
+  assert.match(h.textOf(f.root).replace(/\s+/g, ''), /包含2个展示位的3个闪耀礼包/);
+  f.store.quote = { id: 'existing', label: '确认中', costItems: [], expectedRewards: [] };
+  await h.flush();
+  assert.doesNotMatch(h.textOf(f.root), /NaN|undefined/);
+});
+
+function canPanelRooms() {
+  const snapshot = state();
+  snapshot.facilities = ['11', '9007199254740993', '9007199254740995'].map((id, i) => ({
+    id, name: i ? '动物棚' : '动物窝', level: 2, moduleType: i ? 7 : 6, active: i !== 2,
+    ranch: { id, husbandryType: i ? 2 : 1, count: 0, capacity: 3, animals: [], shelves: [] },
+  }));
+  return snapshot;
+}
+
+const initialCanRule = { enabled: true, canEnabled: true, canRanchId: '11', canStage: 2, canBucketId: '7003',
+  canDailyMinutes: 100, canReserveMinutes: 5, canRefill: true, canRefillDailyLimit: 2, canRefillReserve: 1 };
+
+test('多栏罐头面板添加自动选中另一处已建栏舍，可以独立选阶段且只在保存时写入', async () => {
+  const f = fixture(initialCanRule, canPanelRooms());
+  await h.flush();
+  const field = name => h.findAll(f.root, node => node.props.name === name)[0];
+  assert.ok(!field('canAdditionalRanch0'));
+  h.click(button(f.root, '添加栏舍'));
+  await h.flush();
+  assert.equal(button(f.root, '添加栏舍'), undefined);
+  assert.match(h.textOf(f.root), /已选 2 个栏舍/);
+  assert.equal(h.findAll(field('canRanchId'), node => node.tag === 'option' && node.props.disabled && node.props.value === '9007199254740993').length, 1);
+  assert.equal(h.findAll(field('canAdditionalRanch0'), node => node.tag === 'option').length, 2);
+  field('canAdditionalStage0').props['onUpdate:modelValue'](3);
+  await h.flush();
+  assert.equal(f.posts.length, 0);
+  h.findAll(f.root, node => node.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const { body, config } = f.posts.at(-1);
+  assert.equal(config.headers['x-account-id'], 'account-a');
+  assert.deepEqual(JSON.parse(JSON.stringify(body.canAdditional)), [{ ranchId: '9007199254740993', stage: 3 }]);
+  assert.deepEqual([body.canRanchId, body.canStage, body.canDailyMinutes, body.canRefillDailyLimit], ['11', 2, 100, 2]);
+  assert.equal(f.posts.length, 1);
+});
+
+test('多栏罐头面板移除第一栏时保留下一栏和阶段，撤销草稿及切号不沿用未保存范围', async () => {
+  const canAdditional = [{ ranchId: '9007199254740993', stage: 4 }];
+  const f = fixture({ ...initialCanRule, canAdditional }, canPanelRooms());
+  await h.flush();
+  const remove = i => h.findAll(f.root, node => node.props['aria-label'] === `移除第 ${i} 个加速栏舍`)[0];
+  h.click(remove(2));
+  await h.flush();
+  assert.ok(!remove(2));
+  assert.equal(canAdditional.length, 1);
+  f.mount('account-b');
+  await h.flush();
+  assert.ok(remove(2));
+  h.click(remove(1));
+  await h.flush();
+  h.findAll(f.root, node => node.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const saved = f.posts.at(-1);
+  assert.equal(saved.config.headers['x-account-id'], 'account-b');
+  assert.equal(saved.body.canRanchId, '9007199254740993');
+  assert.equal(saved.body.canStage, 4);
+  assert.equal(saved.body.canAdditional.length, 0);
+  assert.equal(f.posts.length, 1);
+});
+
+test('多栏罐头已保存目标暂不可用时显示原选择，不会把别的栏舍补进来', async () => {
+  const canAdditional = [{ ranchId: '44', stage: 3 }];
+  const f = fixture({ ...initialCanRule, canAdditional }, canPanelRooms());
+  await h.flush();
+  assert.match(h.textOf(f.root), /已保存的栏舍（当前不可用）/);
+  h.findAll(f.root, node => node.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(f.posts.at(-1).body.canAdditional)), canAdditional);
+});
+
+test('自种只代表需要牧草，不冒充已播种。种子预算为零时说明只用库存，已有用量按当天余额计算', async () => {
+  const f = fixture({ enabled: true, growGrass: true, smartFeed: true, grassSeedDailyGold: 0 });
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  f.store.automation.forage = { ready: true, stored: 46, active: true };
+  await h.flush();
+  assert.match(text(), /上次储备46份.*达到补种条件/);
+  assert.match(text(), /只用库存种子/);
+  assert.doesNotMatch(text(), /补种中/);
+  const budget = h.findAll(f.root, n => n.tag === 'input' && n.props.name === 'grassSeedDailyGold')[0];
+  assert.ok(budget);
+  budget.props['onUpdate:modelValue'](80);
+  f.store.automation.usage = { 'forage:1001': 20 };
+  await h.flush();
+  assert.match(text(), /当日购种预算余60金币/);
+  f.store.automation.usage = { 'forage:1001': 100 };
+  await h.flush();
+  assert.match(text(), /今日购种预算已用完/);
+  assert.equal(f.posts.length, 0);
 });
