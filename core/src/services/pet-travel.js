@@ -13,12 +13,14 @@ const model = require('./pet-travel-model');
 const cards = require('./pet-travel-cards');
 const cardLedger = require('./pet-travel-card-receipts');
 const social = require('./pet-travel-social');
+const timing = require('./pet-travel-timing');
 const access = require('./pet-travel-access');
 const guards = require('./pet-guard');
 const { quantity } = require('./pet-travel-season');
+const goldLedger = require('./pet-travel-gold');
 
 const defaultPolicy = { ...access.defaults, smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false,
-  rotateGuard: false, dogId: 0, dogPriority: Object.freeze([]), foodId: 0, toyId: 0, count: 1 };
+  rotateGuard: false, quietTravel: false, joinWaitMinutes: 0, dogId: 0, dogPriority: Object.freeze([]), foodId: 0, toyId: 0, count: 1 };
 const foodCatalog = model.foods.map(([id, name, , goods]) => ({ id, name, goldSupply: !!goods }));
 const foodLists = ['foodPriority', 'buyFoodIds'];
 const validFoodList = (list, goldOnly) => list === undefined || (Array.isArray(list)
@@ -28,7 +30,9 @@ const dayOf = access.day;
 const validPriority = ids => ids === undefined || (Array.isArray(ids) && ids.length <= 32
   && ids.every(id => isInt(id, 1)) && new Set(ids).size === ids.length);
 const validPolicy = p => typeof p?.smart === 'boolean' && isInt(p.dailyGold, 0, 1000000) && access.valid(p)
-  && validPriority(p.dogPriority) && (p.rotateGuard === undefined || typeof p.rotateGuard === 'boolean')
+  && (p.quietTravel === undefined || typeof p.quietTravel === 'boolean')
+  && (p.joinWaitMinutes === undefined || isInt(p.joinWaitMinutes, 0, 30))
+  && validPriority(p.dogPriority) && validPriority(p.guardPriority) && (p.rotateGuard === undefined || typeof p.rotateGuard === 'boolean')
   && (p.autoRewards === undefined || typeof p.autoRewards === 'boolean')
   && typeof p.autoDepart === 'boolean' && typeof p.autoClaim === 'boolean' && isInt(p.dogId)
   && validFoodList(p.foodPriority, false) && validFoodList(p.buyFoodIds, true)
@@ -40,12 +44,6 @@ const needsTravel = r => hasAutomation(r.policy) || r.guardChange || r.sentInvit
 
 const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
 
-function validLedgerDay(day) {
-  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
-  const time = Date.parse(day + 'T00:00:00Z');
-  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day;
-}
-
 // Only these fixed labels can reach the panel. A key in a local file may
 // contain private data and must never become a diagnostic string.
 function journalProblem(r) {
@@ -55,13 +53,13 @@ function journalProblem(r) {
       Object.hasOwn(labels, key) && isInt(hold?.at, 1) && isInt(hold.checks)
       && (!progress.isReward(key) || (Array.isArray(hold.ids) && hold.ids.length > 0
         && hold.ids.every(id => isInt(id, 1)) && new Set(hold.ids).size === hold.ids.length)))) return 'ORDERS';
-  if (!isInt(r.spent) || (!validLedgerDay(r.day) && (r.day !== '' || r.spent !== 0))
-    || (r.confirmedGold !== undefined && !isInt(r.confirmedGold, 0, r.spent))
-    || (r.legacyGold !== undefined && !isInt(r.legacyGold, 0, r.spent - (r.confirmedGold ?? 0)))) return 'GOLD';
+  if (!goldLedger.valid(r)) return 'GOLD';
   if (!guards.valid(r)) return 'GUARD';
-  if (!social.validJoinRejections(r.joinRejections)) return 'CONTACTS';
+  if (!social.validJoinRejections(r.joinRejections)
+    || (r.joinUntil !== undefined && !isInt(r.joinUntil, 1))
+    || (r.joinAfter !== undefined && !isInt(r.joinAfter))) return 'CONTACTS';
   if (r.cards !== undefined && (!object(r.cards?.holds) || !Array.isArray(r.cards.history) || !isInt(r.cards.spent)
-    || (r.cards.spent > 0 && (!validLedgerDay(r.cards.day) || r.cards.day !== r.day))
+    || (r.cards.spent > 0 && (!goldLedger.validLedgerDay(r.cards.day) || r.cards.day !== r.day))
     || !Object.values(r.cards.holds).every(h => cards.isCard(h?.key) && isInt(h.at, 1) && isInt(h.checkAt, 1))))
     return 'POSTCARDS';
   const tiers = ids => Array.isArray(ids) && ids.every(id => isInt(id, 1, 200));
@@ -79,7 +77,7 @@ const schema = {
   initial: () => ({ policy: { ...defaultPolicy }, seq: 0, lastDog: 0, initialChecked: false, holds: {}, blocked: {},
     day: '', spent: 0, progress: { checked: {} }, seenLetters: [], finished: { album: [], pass: [] } }),
   normalizeHeader: r => require('./pet-travel-migration').header(r),
-  migrate: r => require('./pet-travel-migration').upgrade(r, foodCatalog, validPolicy, defaultPolicy),
+  migrate: (r, now) => require('./pet-travel-migration').upgrade(r, foodCatalog, validPolicy, defaultPolicy, now),
   diagnose: journalProblem,
   validate: r => !journalProblem(r),
   active: r => needsTravel(r) || r.pendingEvents?.length,
@@ -102,7 +100,8 @@ function view(ctx, state, gold) {
   const awaitingSupply = !!held.buy || Object.hasOwn(record, 'replenishment');
   const canStart = !state.starter && !record.guardChange && !held.start && !held.settle && !held.initial && state.stage === 'home' && state.guardKnown;
   const result = { ...safe, letters, stamp, supplyStamp, canStart,
-    canBuy: !state.starter && !awaitingSupply && !held.start && !held.initial,
+    goldLocked: goldLedger.locked(record), reservedGuard: guards.reserve(record.policy, state.guard),
+    canBuy: !goldLedger.locked(record) && !state.starter && !awaitingSupply && !held.start && !held.initial,
     awaitingSupply,
     canSettle: !held.settle && state.stage === 'settle' && settlementKey !== record.stoppedTrip?.key && settlementKey !== record.settled,
     canClaim: !held.letter && letters.some(row => row.ready),
@@ -137,8 +136,11 @@ function view(ctx, state, gold) {
   const next = smartPlan(preferred, { ...result, canInitial: result.canInitial && ready('initial'),
     canClaim: result.canClaim && ready('letter'), canSettle: result.canSettle && ready('settle') }, gold);
   const immediate = ['initial', 'letter', 'settle'].includes(next.action);
-  result.plan = immediate || state.starter ? next : progress.propose(record, state.now) || next;
-  if (!immediate && !['pass', 'album'].includes(result.plan.action))
+  result.plan = immediate || state.starter || ctx.quietTrip ? next : progress.propose(record, state.now) || next;
+  const waiting = timing.waiting(record, result);
+  if (waiting) result.invitationWait = waiting;
+  result.dailyQuiet = ctx.quietTrip || ctx.permission().quiet === true;
+  if (!ctx.quietTrip && !immediate && !['pass', 'album'].includes(result.plan.action))
     result.plan = guards.next(record, result) || result.plan;
   if (record.policy.smart && record.policy.autoJoin && record.replenishment && result.plan.action === 'start')
     result.plan = { reason: '正在核对补给到账数量，确认后重新匹配同游邀请' };
@@ -163,7 +165,7 @@ function chooseAuto(record, panel) {
   const ready = key => !(record.blocked[key]?.until > panel.now);
   if (panel.starter) {
     if ((p.autoClaim || p.autoDepart) && panel.canInitial && ready('initial')) return { action: 'initial' };
-    return p.autoRewards && panel.progress?.passReady ? { action: 'pass' } : null;
+    return p.autoRewards && panel.progress?.passReady ? { action: 'pass' } : guards.next(record, panel);
   }
   if (p.autoClaim && panel.canClaim && ready('letter')) return { action: 'letter' };
   if (p.autoClaim && panel.canSettle && ready('settle')) return { action: 'settle' };
@@ -174,7 +176,7 @@ function chooseAuto(record, panel) {
   const rotation = guards.next(record, panel);
   if (rotation) return rotation;
   if (!p.autoDepart || !panel.canStart) return null;
-  const idle = panel.dogs.filter(d => d.state === 'idle' && (!p.dogId || d.id === p.dogId));
+  const idle = panel.dogs.filter(d => d.state === 'idle' && d.id !== panel.reservedGuard && (!p.dogId || d.id === p.dogId));
   const dog = (p.rotateGuard && idle.find(d => d.id === record.guardReleased)) || preferredDog(idle, p.dogPriority) || idle.find(d => d.id !== record.lastDog) || idle[0];
   const food = panel.foods.find(f => f.unlocked && f.count >= p.count && (!p.foodId || p.foodId === f.id));
   if (!dog || !food || (p.toyId && !panel.toys.some(toy => toy.id === p.toyId && toy.count))) return null;
@@ -220,6 +222,8 @@ function configure(ctx, request) {
   access.authorize(record.policy, input, request);
   const policy = Object.fromEntries(Object.keys(defaultPolicy).map(key => [key, input[key] ?? defaultPolicy[key]]));
   policy.dogPriority = [...(input.dogPriority ?? record.policy.dogPriority ?? [])];
+  const guardPriority = input.guardPriority ?? record.policy.guardPriority;
+  if (guardPriority?.length) policy.guardPriority = [...guardPriority];
   for (const key of [...access.lists, ...foodLists]) {
     const list = input[key] === undefined ? record.policy[key] : input[key];
     if (list !== undefined) policy[key] = Array.isArray(list) ? [...list] : list;
@@ -229,11 +233,11 @@ function configure(ctx, request) {
   if ((expanded || newBudget) && request.acceptGold !== true) throw new Error('请确认金币补购名单和每日上限');
   policy.autoRewards = input.autoRewards === true;
   policy.rotateGuard = input.rotateGuard ?? record.policy.rotateGuard ?? false;
-  if (!policy.rotateGuard) delete record.guardReleased;
+  if (!policy.rotateGuard || policy.guardPriority?.length) delete record.guardReleased;
   if (policy.smart) Object.assign(policy, { autoClaim: true, autoDepart: true });
   delete record.inviteAfter;
   delete record.inviteRetry;
-  delete record.joinAfter;
+  timing.clearWindow(record);
   record.cards.nextAt = 0;
   delete record.policyRecovered;
   ctx.update(request, policy);
@@ -245,6 +249,7 @@ function createPetTravel(deps = {}) {
   const settings = ctx => ({ revision: ctx.revision(), policy: { ...defaultPolicy, ...ctx.record.policy }, spent: ctx.record.spent,
     confirmedGold: ctx.record.confirmedGold ?? null, legacyGold: ctx.record.legacyGold ?? 0,
     policyRecovered: ctx.record.policyRecovered === true,
+    goldLocked: goldLedger.locked(ctx.record), goldRecovered: ctx.record.goldRecovery?.detected === ctx.record.day,
     goldDay: ctx.record.day, fragmentsSpent: ctx.record.cards.spent });
 
   async function fetchState(ctx, checkGuard) {
@@ -283,6 +288,8 @@ function createPetTravel(deps = {}) {
   }
   async function operate(ctx, command, request) {
     const { record } = ctx;
+    const quietTrip = command === 'tick' && ctx.quietTrip;
+    if (quietTrip && !timing.quietEnabled(record.policy)) return null;
     restoreEvents(ctx);
     if (command === 'tick' && !needsTravel(record)) return record.pendingEvents?.length ? { retryEvents: true } : null;
     ctx.permission = deps.permission || access.permission;
@@ -343,8 +350,12 @@ function createPetTravel(deps = {}) {
       const detail = code ? `（${code}）` : '';
       return { ...settings(ctx), notice: `暂时无法读取行程${detail}，稍后自动重查。` };
     }
+    if (state.stage !== 'home' && (record.joinUntil || record.joinAfter)) {
+      timing.clearWindow(record);
+      ctx.save();
+    }
     const beforeSync = record.seq;
-    if (command === 'panel' || (auto && (record.policy.smart || record.policy.autoRewards))) {
+    if (command === 'panel' || (auto && !quietTrip && (record.policy.smart || record.policy.autoRewards))) {
       const mode = !auto ? 'panel' : record.policy.smart ? 'smart' : 'rewards';
       // Only the account ledger survives a new login. A previous socket's
       // claimability and errors must not satisfy this connection's first read.
@@ -362,14 +373,23 @@ function createPetTravel(deps = {}) {
       if (record.holds.buy || record.replenishment) reconcile(ctx, state, { purchaseOnly: true });
       return social.panel(ctx, state, view(ctx, state, gold), gold);
     }
-    const checkedCard = await cardLedger.reconcile(ctx);
-    const checkedInvite = await social.reconcile(ctx, state);
+    const checkedCard = !quietTrip && await cardLedger.reconcile(ctx);
+    const checkedInvite = !quietTrip && await social.reconcile(ctx, state);
     const guardResolved = guards.reconcile(ctx, state);
     const resolved = reconcile(ctx, state) || guardResolved || checkedInvite || checkedCard || record.seq !== beforeSync;
     const payload = () => ({ ...settings(ctx), travel: view(ctx, state, gold) });
     if (command === 'panel' || (auto && resolved)) return payload();
     let panel = view(ctx, state, gold);
-    let input = auto ? chooseAuto(record, panel) : request;
+    const automatic = current => {
+      if (!quietTrip) return chooseAuto(record, current);
+      const policy = { ...record.policy, autoRewards: false, rotateGuard: false };
+      const next = chooseAuto({ ...record, policy }, current);
+      if (next?.action === 'start' && (current.awaitingSupply || current.invitationWait)) return null;
+      return ['initial', 'letter', 'settle', 'start'].includes(next?.action) ? next : null;
+    };
+    let input = auto ? automatic(panel) : request;
+    if (input?.action === 'buy' && goldLedger.locked(record))
+      throw new Error('旧金币记录已备份，今日仅用库存，明日按原设置恢复补购');
     const confirmedSupply = input?.action === 'buy' && input.partner === undefined && input.stamp === panel.supplyStamp;
     if (!auto && !confirmedSupply && (!input || input.stamp !== panel.stamp)) throw Object.assign(new Error('行程、行囊或账号已变化，请刷新后重新确认'), { code: 'TRAVEL_STALE' });
     if (input?.action === 'guard') {
@@ -384,7 +404,7 @@ function createPetTravel(deps = {}) {
       return { ...payload(), ...outcome };
     }
     const urgent = ['initial', 'letter', 'settle'].includes(input?.action);
-    if ((!auto && input.action === 'invite') || (auto && !urgent && record.policy.autoInvite)) {
+    if ((!auto && input.action === 'invite') || (auto && !quietTrip && !urgent && record.policy.autoInvite)) {
       const send = () => social.send(ctx, state, auto ? null : input, async () => {
         state = await fetchState(ctx, guard);
         return state;
@@ -419,12 +439,15 @@ function createPetTravel(deps = {}) {
         && dayOf(ctx.now() + 30000) === day;
       return smartPlan(record, { ...panel, canBuy, canClaim: false }, gold, offer.count, true);
     };
-    const joinOnlySupply = !record.policy.smart && access.canFundJoin(record.policy)
+    // With no wait configured, preserve the original one-portion solo
+    // fallback. A waiting pet can quote the full invitation before buying.
+    const joinSupply = (!record.policy.smart || record.policy.joinWaitMinutes > 0) && access.canFundJoin(record.policy)
       && panel.canBuy && record.spent < record.policy.dailyGold;
-    const canPack = flexible ? panel.dogs.some(d => d.state === 'idle')
-      && panel.foods.some(f => f.unlocked && (f.count > 0 || (joinOnlySupply && f.order)))
+    const canPack = flexible ? panel.dogs.some(d => d.state === 'idle' && d.id !== panel.reservedGuard)
+      && panel.foods.some(f => f.unlocked && (f.count > 0 || (joinSupply && f.order)))
       : input?.action === 'start';
-    if (joining || (auto && !urgent && canPack && record.policy.autoJoin && panel.canStart
+    if (joining || (auto && !quietTrip && !urgent && canPack && record.policy.autoJoin && panel.canStart
+      && (!record.joinUntil || record.joinUntil > state.now) && access.allowed(ctx)
       && !record.replenishment && !(record.blocked.start?.until > state.now)
       && record.policy.joinList?.length !== 0 && social.canAttemptAutoJoin(ctx)
       && record.stoppedStart?.key !== tripTarget(state) && !(record.joinAfter > state.now))) {
@@ -462,12 +485,11 @@ function createPetTravel(deps = {}) {
           return { ...payload(), changed: true, message: '同游条件已变化，下一轮重新安排行程' };
         }
       }
-      if (!partner && auto) {
-        record.joinAfter = state.now + 120;
-        ctx.save();
-      }
+      if (!partner && auto && access.allowed(ctx)) timing.noInvitation(ctx, state.now);
     }
-    if (auto && !input && !state.starter) {
+    // Keep free claims and a confirmed joint order ahead of any solo trip.
+    if (auto && !partner && ['start', 'buy'].includes(input?.action) && timing.waiting(record, panel)) return payload();
+    if (auto && !quietTrip && !input && !state.starter) {
       const outcome = await cards.tick(ctx);
       state.now = access.seconds(ctx);
       if (outcome) return { ...payload(), ...outcome };
@@ -485,7 +507,7 @@ function createPetTravel(deps = {}) {
       panel = view(ctx, state, gold);
       if (!auto && input.stamp !== panel.stamp) throw Object.assign(new Error('行程或行囊已变化，请刷新邀请'), { code: 'TRAVEL_STALE' });
       if (auto) {
-        const fresh = chooseAuto(record, panel);
+        const fresh = automatic(panel);
         if (key === 'buy' && !sameSupply(input, fresh)) return { ...payload(), changed: true };
         input = fresh;
       }
@@ -498,6 +520,7 @@ function createPetTravel(deps = {}) {
       return { ...payload(), changed: true, failed: true, message: '领取条件已变化或暂时无法核实，本次未提交' };
     }
     if (key === 'buy') {
+      if (goldLedger.locked(record)) return payload();
       if (manualTopUp && (!social.live(ctx, partner) || plan.hold.before + input.count !== partner.count))
         throw new Error('同游邀请已失效或缺量已变化，本次未购买');
       if (auto && ((record.policy.buyFoodIds && !record.policy.buyFoodIds.includes(input.foodId))
@@ -574,7 +597,10 @@ function createPetTravel(deps = {}) {
     cards: request => run(schema, ctx => operate(ctx, 'cards', request)),
     configure: request => run(schema, ctx => operate(ctx, 'configure', request)),
     action: request => run(schema, ctx => operate(ctx, 'action', request)),
-    tick: current => run(schema, ctx => operate(ctx, 'tick'), current),
+    tick: (current, options) => run(schema, ctx => {
+      ctx.quietTrip = options?.quietTrip === true;
+      return operate(ctx, 'tick');
+    }, current),
   };
 }
 

@@ -33,7 +33,7 @@ function normalizePolicy(p, catalog) {
   }
 }
 
-function upgrade(r, catalog, validPolicy, defaults) {
+function upgrade(r, catalog, validPolicy, defaults, now) {
   if (!plain(r.holds) || !plain(r.blocked) || !plain(r.finished)) return null;
   if (plain(r.policy)) normalizePolicy(r.policy, catalog);
   if (!plain(r.policy) || !validPolicy(r.policy)) {
@@ -42,7 +42,7 @@ function upgrade(r, catalog, validPolicy, defaults) {
     r.policy = { ...defaults, dailyGold: 0, dailyFragments: 0, buyFoodIds: [], joinList: [], inviteList: [] };
     r.policyRecovered = true;
   }
-  numbers(r, ['seq', 'spent', 'legacyGold', 'confirmedGold', 'guardUntil', 'guardReleased']);
+  numbers(r, ['seq', 'spent', 'legacyGold', 'confirmedGold', 'guardUntil', 'guardReleased', 'joinUntil', 'joinAfter']);
   numbers(r.guardChange, ['to', 'from', 'at', 'seconds']);
   if (plain(r.joinRejections)) numbers(r.joinRejections, Object.keys(r.joinRejections));
   for (const key of ['legacyGold', 'confirmedGold']) if (r[key] === null) delete r[key];
@@ -69,6 +69,7 @@ function upgrade(r, catalog, validPolicy, defaults) {
       }
     }
   }
+  require('./pet-travel-gold').recover(r, now);
   // Diary entries are display-only. Never promote a diary line to a receipt.
   if (!history.valid(r.history)) {
     const entries = [];

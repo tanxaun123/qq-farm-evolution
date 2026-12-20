@@ -4,7 +4,7 @@ import api from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { panelTransport } from '@/composables/useGamePanel'
 
-const props = defineProps<{ accountId: string }>()
+const props = defineProps<{ accountId: string, receiptAt?: number, harvestAt?: number }>()
 
 const data = ref<any>(null)
 const loading = ref(false)
@@ -169,6 +169,16 @@ async function act(path: string, body: Record<string, unknown>, label: string) {
   }
   catch (cause: any) {
     if (turn !== generation || !alive) return
+    if (!confirmed && path === '/daily-seed/claim') {
+      // The grant can arrive before the HTTP response. Read it once,
+      // without repeating the claim or crossing an account change.
+      const next = await load().catch(() => null)
+      if (turn !== generation || !alive) return
+      if (next && !next.dailySeed.closed && (next.dailySeed.claimed || next.dailySeed.verifying === true)) {
+        data.value = next
+        return
+      }
+    }
     data.value = null
     const detail = cause?.response?.data?.error || cause?.message
     error.value = confirmed ? '状态刷新失败，请刷新。' : detail || '操作失败'
@@ -203,10 +213,80 @@ const period = computed(() => {
   }
 })
 
+type ReceiptLine = { at: number, time: string, kind: string, label: string, detail: string, settled: boolean }
+
+function receiptLine(row: any): ReceiptLine[] {
+  const recovered = row?.action === 'claimSeed' && row.recovered === true
+  if (!Number.isSafeInteger(row?.at) || row.at <= 0 || row.at > 4102444800000
+    || (typeof row.auto !== 'boolean' && !(recovered && row.auto === null)) || !/^[1-9]\d{0,18}$/.test(row.amount)) return []
+  const time = new Date(row.at + 28800000).toISOString().slice(5, 19).replace('-', '/').replace('T', ' ')
+  const origin = row.auto === null ? '' : row.auto ? '托管' : '手动'
+  const base = { at: row.at, time, kind: recovered ? origin + '补核' : origin, settled: row.action === 'settle' }
+  if (row.action === 'claimSeed' && row.amount === '24')
+    return [{ ...base, label: '每日领种', detail: recovered ? '24 粒已领取' : '+24 粒种子' }]
+  if (row.action === 'start' && /^[1-9]\d{0,18}$/.test(row.base))
+    return [{ ...base, label: '投入 ' + row.amount + ' 个黑布林', detail: '底价 ' + row.base + ' 金豆豆' }]
+  if (row.action === 'continue' && [1, 2, 3].includes(row.round))
+    return [{ ...base, label: '第 ' + row.round + ' 轮报价' + (row.doubled === true ? ' · 暴击' : ''), detail: row.amount + ' 金豆豆' }]
+  if (row.action === 'settle')
+    return [{ ...base, label: '分享出售', detail: '+' + row.amount + ' 金豆豆' }]
+  return []
+}
+const receipts = computed<ReceiptLine[]>(() => {
+  const rows = data.value?.receipts
+  return Array.isArray(rows) ? rows.slice(-12).reverse().flatMap(receiptLine) : []
+})
+
+const latestReceipt = computed(() => receipts.value[0])
+const highestQuote = computed(() => {
+  const totals: unknown[] = Array.isArray(data.value?.quoteTotals) ? data.value.quoteTotals : []
+  return [...totals, data.value?.quote?.totalGold].reduce<bigint>((best, item) => {
+    if (!/^[1-9]\d{0,18}$/.test(String(item))) return best
+    const value = BigInt(String(item))
+    return value > best ? value : best
+  }, 0n).toString()
+})
+
+// Each completed patrol publishes a clock value. Only request the corresponding
+// local snapshot. Never poll the game or replace a user's unsaved choices.
+const unseen = computed(() => Number.isSafeInteger(props.receiptAt) && Number(props.receiptAt) > (data.value?.lastResult?.at || 0))
+watch([() => props.receiptAt, loading, busy, editing, () => props.accountId], (_, __, onCleanup) => {
+  const state = data.value
+  if (!state || !unseen.value || loading.value || busy.value || editing.value || error.value) return
+  const turn = generation
+  let valid = true
+  const current = () => valid && alive && turn === generation && state === data.value
+    && !loading.value && !busy.value && !editing.value && !error.value
+  const read = async () => {
+    if (!current() || (typeof document !== 'undefined' && document.hidden)) return
+    if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', read)
+    try {
+      const response = await api.get('/api/activity/qingmei/progress', {
+        ...panelTransport(props.accountId, current), timeout: 6000,
+      })
+      const fresh = response.data?.data
+      if (!current() || !response.data?.ok || !Number.isSafeInteger(fresh?.lastResult?.at)
+        || fresh.lastResult.at < Number(props.receiptAt) || fresh.policy?.revision !== state.policy.revision) return
+      data.value = checkedSnapshot(fresh)
+    }
+    catch { /* Keep the latest complete view. A new receipt can replace it. */ }
+  }
+  if (typeof document !== 'undefined' && document.hidden) document.addEventListener?.('visibilitychange', read)
+  else void read()
+  onCleanup(() => {
+    valid = false
+    if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', read)
+  })
+}, { flush: 'post' })
+
 // An expected harvest is a hint to re-read inventory once. A user can keep
 // editing an unsaved budget or considering a quote across that transition.
 let lastBoundaryRead = 0
-watch(() => props.accountId, () => { lastBoundaryRead = 0 }, { flush: 'sync' })
+let lastEarlyRead = 0
+watch(() => props.accountId, () => {
+  lastBoundaryRead = 0
+  lastEarlyRead = 0
+}, { flush: 'sync' })
 watch(data, (state, _, onCleanup) => {
   const guide = state?.guide
   if (!Number.isSafeInteger(guide?.serverNow) || state.quote) return
@@ -217,26 +297,43 @@ watch(data, (state, _, onCleanup) => {
   if (!at) return
   const turn = generation
   let due = false
+  let early = 0
   const safe = () => alive && turn === generation && state === data.value && !loading.value && !busy.value
     && !editing.value && !error.value && (typeof document === 'undefined' || !document.hidden)
   const readOnce = () => {
     if (!due || !safe()) return
     due = false
-    lastBoundaryRead = at
+    if (early) lastEarlyRead = early
+    else lastBoundaryRead = at
     void load().then((next) => {
       if (next && safe()) data.value = next
     }).catch(() => {
       if (safe()) error.value = '到点后未能读取最新库存，请刷新。'
     })
   }
-  const timer = setTimeout(() => {
+  const fire = () => {
     due = true
     readOnce()
-  }, (at - guide.serverNow + (at === harvest ? 5 : 1)) * 1000)
-  const stop = watch([loading, busy], readOnce)
+  }
+  const delay = (at - guide.serverNow + (at === harvest ? 5 : 1)) * 1000
+  const scheduled = Date.now() + delay
+  let timer = setTimeout(fire, delay)
+  // Advance this read for a real early harvest only. A patrol receipt
+  // replaces the snapshot and cancels the timer before we read again.
+  const stopHarvest = watch(() => props.harvestAt, (signal) => {
+    if (at !== harvest || due || early || !Number.isSafeInteger(signal) || !Number.isSafeInteger(guide.harvestAt)
+      || Number(signal) <= Math.max(lastEarlyRead, guide.harvestAt)) return
+    const wait = state.policy.brew ? 8000 : 5000
+    if (scheduled <= Date.now() + wait) return
+    early = Number(signal)
+    clearTimeout(timer)
+    timer = setTimeout(fire, wait)
+  }, { immediate: true })
+  const stop = watch([loading, busy, editing], readOnce)
   if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', readOnce)
   onCleanup(() => {
     clearTimeout(timer)
+    stopHarvest()
     stop()
     if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', readOnce)
   })
@@ -414,8 +511,9 @@ defineExpose({ refresh })
         </p>
       </div>
       <div v-if="error" class="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{{ error }}</div>
-      <div v-if="data?.pending" class="text-sm text-amber-600">上次操作仍在核对中，已禁止重复提交。请刷新查看进度。</div>
-      <div v-if="data && !data.dailySeed.closed && !data.dailySeed.known && !claimed" class="text-sm">暂未读到发种记录，请刷新。</div>
+      <div v-if="data?.dailySeed?.verifying" role="status" class="rounded-lg bg-amber-500/10 px-4 py-3 text-sm">正在自动核对今日发种记录，无需再次领取。</div>
+      <div v-else-if="data?.pending" class="text-sm text-amber-600">上次操作仍在核对中，已禁止重复提交。请刷新查看进度。</div>
+      <div v-if="data && !data.dailySeed.verifying && !data.dailySeed.closed && !data.dailySeed.known && !claimed" class="text-sm">暂未读到发种记录，请刷新。</div>
       <div v-if="notice" class="rounded-lg bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ notice }}</div>
 
       <div class="flex flex-wrap items-center gap-2">
@@ -434,11 +532,41 @@ defineExpose({ refresh })
         </BaseButton>
       </div>
 
+      <details v-if="latestReceipt" class="group overflow-hidden rounded-xl border border-violet-400/20 bg-violet-400/5">
+        <summary class="flex min-h-12 cursor-pointer list-none items-center gap-2.5 p-3">
+          <span class="grid size-8 shrink-0 place-items-center rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+            <span class="i-carbon-checkmark-filled text-lg" aria-hidden="true" />
+          </span>
+          <span class="min-w-0 flex-1">
+            <span class="flex flex-wrap items-center gap-x-2 text-xs opacity-75">
+              <span>{{ latestReceipt.kind }} · {{ latestReceipt.time }}</span>
+              <span>最近记录 {{ receipts.length }}</span>
+            </span>
+            <span class="mt-1 flex flex-wrap items-center justify-between gap-x-2 break-all text-sm font-medium">
+              <span>{{ latestReceipt.label }}</span>
+              <span :class="latestReceipt.settled ? 'text-emerald-600 dark:text-emerald-400' : ''" class="tabular-nums">{{ latestReceipt.detail }}</span>
+            </span>
+          </span>
+          <span aria-hidden="true" class="i-carbon-chevron-down shrink-0 transition-transform group-open:rotate-180" />
+        </summary>
+        <div class="border-t border-violet-400/15 px-3 pb-2">
+          <div v-for="(row, index) of receipts.slice(1)" :key="row.at + '-' + index" class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-violet-400/10 py-2 text-sm">
+            <div>
+              <div class="text-xs tabular-nums opacity-70">{{ row.kind }} · {{ row.time }}</div>
+              <div>{{ row.label }}</div>
+            </div>
+            <span class="break-all tabular-nums" :class="row.settled ? 'text-emerald-600 dark:text-emerald-400' : ''">{{ row.detail }}</span>
+          </div>
+          <p class="pt-2 text-xs leading-relaxed opacity-70">北京时间 · 最多保留 12 笔成功操作。补核显示确认时间。报价不计入余额，到账金额以分享出售记录为准。</p>
+        </div>
+      </details>
+      <p v-if="editing && unseen" class="text-xs text-violet-600 dark:text-violet-300">托管有新记录，已保留正在编辑的设置。保存后显示最新结果。</p>
+
       <div class="plum-stats grid grid-cols-2 gap-2 text-sm text-gray-600 lg:grid-cols-4 dark:text-gray-300">
         <div>黑布林库存：<span class="font-semibold">{{ data?.balance ?? '—' }}</span></div>
         <div>金豆豆余额：<span class="font-semibold">{{ data?.rewardBalance ?? '—' }}</span></div>
         <div>当前轮次：<span class="font-semibold">{{ data?.currentRound ?? 0 }} / {{ data?.maxRounds ?? 3 }}</span></div>
-        <div>底价：<span class="font-semibold">{{ data?.baseGold ?? 0 }}</span> ｜ 最高：<span class="font-semibold">{{ data?.quoteTotals?.[data.quoteTotals.length - 1] ?? 0 }}</span></div>
+        <div>底价：<span class="font-semibold">{{ data?.baseGold ?? 0 }}</span> ｜ 最高：<span class="font-semibold">{{ highestQuote }}</span></div>
       </div>
 
       <div v-if="data?.actions?.start?.enabled && (data.nextFruit || protectedCount || bonusCount)" class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl bg-violet-50 px-4 py-3 text-sm text-violet-950 dark:bg-violet-950/40 dark:text-violet-100">
@@ -581,7 +709,7 @@ defineExpose({ refresh })
             </BaseButton>
             <span>{{ data.policy.claim || data.policy.plant || data.policy.brew || data.policy.share ? '已启用' : '已关闭' }}</span>
           </div>
-          <p v-if="data.lastResult">最近一次成功操作 · {{ data.lastResult.message }}</p>
+          <p v-if="data.lastResult && !receipts.length">最近一次成功操作 · {{ data.lastResult.message }}</p>
         </fieldset>
       </details>
 

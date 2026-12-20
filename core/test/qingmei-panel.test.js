@@ -26,7 +26,7 @@ async function mount(t) {
     ? { __esModule: true, default: api.instance } : undefined;
   const Panel = h.compileSfcModule(path.join(h.WEB, 'src/components/activity/QingmeiActivityPanel.vue'), resolve);
   const root = h.makeNode('root');
-  const bind = accountId => h.render(h.vue.h(Panel, { accountId }), root);
+  const bind = (accountId, receiptAt, harvestAt) => h.render(h.vue.h(Panel, { accountId, receiptAt, harvestAt }), root);
   const unmount = () => h.render(null, root);
   t.after(() => { unmount(); globalThis.window.confirm = original; });
   api.setGet(async (_url, config) => response(snapshot(config.headers['x-account-id'])));
@@ -472,5 +472,192 @@ test('末日无在田作物时仍按服务器的最后播种时间重读一次�
   assert.match(p.text(), /本期剩余时间不足以新种一茬/);
   t.mock.timers.tick(100000); await h.flush();
   assert.equal(reads, 2);
+  assert.equal(p.api.calls.post.length, 0);
+});
+
+test('托管报价和分享出售随同账号回执更新，每次只读一次本机快照', async t => {
+  const panel = await mount(t);
+  const at = Date.parse('2026-12-20T03:17:38Z');
+  const receipts = [
+    { at: at - 20000, auto: true, action: 'start', amount: '20', base: '240' },
+    { at: at - 10000, auto: true, action: 'continue', amount: '500', round: 1, doubled: true },
+    { at, auto: true, action: 'settle', amount: '750' },
+  ];
+  const reads = [];
+  panel.api.setGet(async (route, config) => {
+    reads.push([route, config.headers['x-account-id']]);
+    const rows = receipts.slice(0, reads.length + 1);
+    return response({ ...snapshot('账号 A'), receipts: rows, lastResult: rows.at(-1),
+      ...(reads.length === 1 ? { quote: { round: 1, totalGold: '500' } } : {}) });
+  });
+  panel.bind('账号 A', at - 10000);
+  await h.flush();
+  assert.match(panel.text(), /第 1 轮报价 · 暴击/);
+  panel.bind('账号 A', at);
+  await h.flush();
+  assert.match(panel.text(), /分享出售/);
+  assert.match(panel.text(), /\+750 金豆豆/);
+  assert.match(panel.text(), /12\/20 11:17:38/);
+  assert.match(panel.text(), /投入 20 个黑布林/);
+  assert.match(panel.text(), /底价 240 金豆豆/);
+  panel.bind('账号 A', at);
+  await h.flush();
+  assert.deepEqual(reads, Array(2).fill(['/api/activity/qingmei/progress', '账号 A']));
+});
+
+test('编辑期间不覆盖输入，切换账号后忽略上个账号的晚回执', async t => {
+  const p = await mount(t);
+  const at = 1797736658000;
+  let reads = 0, resolve;
+  p.api.setGet(async () => { reads++; return new Promise(done => { resolve = done; }); });
+  const node = h.findAll(p.root, n => n.tag === 'div' && n.props?.onInput && n.props?.onChange)[0];
+  node.props.onInput({});
+  p.bind('账号 A', at);
+  await h.flush();
+  assert.equal(reads, 0);
+  assert.match(p.text(), /已保留正在编辑的设置/);
+  p.api.setGet(async () => response(snapshot('账号 B')));
+  p.bind('账号 B');
+  await h.flush();
+  p.api.setGet(async () => { reads++; return new Promise(done => { resolve = done; }); });
+  p.bind('账号 B', at);
+  await h.flush();
+  assert.equal(reads, 1);
+  p.api.setGet(async () => response(snapshot('账号 C')));
+  p.bind('账号 C');
+  await h.flush();
+  resolve(response({ ...snapshot('账号 B'), lastResult: { at, message: '旧回执' } }));
+  await h.flush();
+  assert.doesNotMatch(p.text(), /旧回执/);
+});
+
+test('多轮报价回落时仍显示本轮最高报价，保留大整数精度', async t => {
+  const p = await mount(t);
+  p.api.setGet(async () => response({ ...snapshot('账号 A'), quoteTotals: ['9007199254740993', '700'],
+    quote: { round: 2, totalGold: '700' } }));
+  p.click('刷新');
+  await h.flush();
+  assert.match(p.text(), /最高：9007199254740993/);
+  assert.match(p.text(), /第 2 轮报价：700/);
+});
+
+const lateReceipt = (auto, at) => ({
+  ...snapshot('账号 A'), pending: false,
+  dailySeed: { closed: false, known: true, claimed: true },
+  actions: { claimSeed: { enabled: false } },
+  lastResult: { action: 'claimSeed', at, recovered: true },
+  receipts: [{ action: 'claimSeed', auto, recovered: true, at, amount: '24' }],
+});
+
+test('手动领种应答中断后只补读一次，历史回执没有来源时只展示补核', async t => {
+  const p = await mount(t);
+  p.api.setPost(async () => { throw new Error('写入应答中断'); });
+  p.api.setGet(async () => response(lateReceipt(null, 1797726600000)));
+  p.click('领取今日黑布林种子');
+  await h.flush();
+  assert.match(p.text(), /今日已领取/);
+  assert.match(p.text(), /补核 · 12\/20 08:30:00/);
+  assert.match(p.text(), /24 粒已领取/);
+  assert.doesNotMatch(p.text(), /写入应答中断|托管补核|手动补核/);
+  p.click('今日已领取');
+  assert.deepEqual([p.api.calls.post.length, p.api.calls.get.length], [1, 2]);
+});
+
+test('手动领种收到迟到回执时，自动取回本地记录，不清空原有面板', async t => {
+  const p = await mount(t);
+  p.api.setPost(async () => ({ data: { ok: false, error: '没有首次回包' } }));
+  p.api.setGet(async url => response(url.endsWith('/progress') ? lateReceipt(false, 1797726600000) : {
+    ...snapshot('账号 A'), pending: true, dailySeed: { closed: false, known: true, claimed: false, verifying: true },
+    actions: { claimSeed: { enabled: false } },
+  }));
+  p.click('领取今日黑布林种子');
+  await h.flush();
+  assert.match(p.text(), /正在自动核对/);
+  assert.doesNotMatch(p.text(), /没有首次回包|请刷新查看进度/);
+  p.click('领取今日黑布林种子');
+  p.bind('账号 A', 1797726600000);
+  await h.flush();
+  assert.match(p.text(), /手动补核/);
+  assert.match(p.text(), /今日已领取/);
+  assert.doesNotMatch(p.text(), /正在自动核对/);
+  assert.deepEqual([p.api.calls.post.length, p.api.calls.get.length], [1, 3]);
+});
+
+test('手动领种补读与切号相撞时不带回原账号成功或错误提示', async t => {
+  const p = await mount(t);
+  const delayed = h.deferred();
+  p.api.setPost(async () => { throw new Error('账号 A 写入应答中断'); });
+  p.api.setGet(async (_url, config) => config.headers['x-account-id'] === '账号 A'
+    ? delayed.promise : response(snapshot('账号 B')));
+  p.click('领取今日黑布林种子');
+  await h.waitFor(() => p.api.calls.get.length === 2, '补读领种状态');
+  p.bind('账号 B');
+  await h.flush();
+  delayed.resolve(response(lateReceipt(false, 1797726600000)));
+  await h.flush();
+  assert.match(p.text(), /账号 B/);
+  assert.doesNotMatch(p.text(), /账号 A|手动补核|写入应答中断|今日已领取/);
+});
+
+function earlyField(at = 0) {
+  const state = timedField();
+  state.guide.serverNow -= 295;
+  state.guide.harvestAt = at;
+  return state;
+}
+
+test('提前采收只将原本的库存刷新前移一次，页面操作和过时标记不产生请求', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = await mount(t);
+  let reads = 0;
+  p.api.setGet(async () => {
+    reads++;
+    const state = earlyField(reads === 1 ? 1000 : 2000);
+    if (reads > 1) { state.guide.field = null; state.balance = '20'; }
+    return response(state);
+  });
+  p.click('刷新'); await h.flush();
+  for (const old of [999, 1000, '2000']) {
+    p.bind('账号 A', undefined, old);
+    await h.flush(); t.mock.timers.tick(12000); await h.flush();
+    assert.equal(reads, 1);
+  }
+  p.bind('账号 A', undefined, 2000); await h.flush();
+  t.mock.timers.tick(4999); await h.flush();
+  assert.equal(reads, 1);
+  t.mock.timers.tick(3002); await h.flush();
+  assert.equal(reads, 2);
+  assert.match(p.text(), /黑布林库存：20/);
+  t.mock.timers.tick(400000); await h.flush();
+  assert.equal(reads, 2);
+  assert.equal(p.api.calls.post.length, 0);
+});
+
+test('酿造结果先到时复用本地进度，提前刷新取消，切号也取消旧计划', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = await mount(t);
+  const calls = [];
+  p.api.setGet(async url => {
+    calls.push(url);
+    const state = earlyField();
+    if (url.endsWith('/progress')) {
+      state.guide.field = null;
+      state.lastResult = { action: 'start', at: 3000 };
+      state.receipts = [{ action: 'start', at: 3000, auto: true, base: '80', amount: '7' }];
+    }
+    return response(state);
+  });
+  p.click('刷新'); await h.flush();
+  p.bind('账号 A', undefined, 2000); await h.flush();
+  t.mock.timers.tick(3000); await h.flush();
+  p.bind('账号 A', 3000, 2000); await h.flush();
+  t.mock.timers.tick(50000); await h.flush();
+  assert.match(p.text(), /投入 7 个黑布林/);
+  assert.deepEqual(calls, ['/api/activity/qingmei', '/api/activity/qingmei/progress']);
+  p.bind('账号 B'); await h.flush();
+  p.bind('账号 B', undefined, 4000); await h.flush();
+  p.bind('账号 C'); await h.flush();
+  t.mock.timers.tick(50000); await h.flush();
+  assert.equal(calls.length, 4);
   assert.equal(p.api.calls.post.length, 0);
 });

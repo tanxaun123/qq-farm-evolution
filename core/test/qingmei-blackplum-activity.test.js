@@ -165,7 +165,8 @@ async function fixture(t) {
         if (cmd === 4) {
           assert.equal(Number(req.qingmei_claim_params.grant_id), 5);
           if (f.childOnly) f.claimed = true;
-          else reply.rewards = [f.grant.item];
+          if (f.otherReward) reply.rewards = [{ id: 1005, count: 50 }];
+          else if (!f.childOnly) reply.rewards = [f.grant.item];
         } else if (cmd === 14) {
           f.brew.base_gold = 300;
           reply.qingmei_brew_started = { base_gold: 300 };
@@ -1132,5 +1133,251 @@ test('换线、撤销托管或变更账号会丢弃上一批果实通知的调�
   await step();
   signal();
   assert.equal(qingmei.nextAt(), Infinity);
+  assert.deepEqual(f.writes, []);
+});
+
+test('托管逐笔保留已领、实际投料、报价和结算，查看回执不会发起游戏查询或延长授权', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  await save(f, { claim: true, brew: true, share: true, rounds: 2, fruitLimit: 100, fruitReserve: 50 });
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  for (const [i, action] of ['claimSeed', 'start', 'continue', 'continue', 'settle'].entries()) {
+    const result = await step();
+    const counters = [f.reads.length, f.bagReads, f.writes.length, f.reports];
+    const view = qingmei.getQingmeiProgress();
+    assert.ok(view);
+    assert.deepEqual(view, result.snapshot);
+    assert.equal(view.receipts.length, i + 1);
+    assert.equal(view.receipts.at(-1).action, action);
+    assert.equal(view.receipts.at(-1).auto, true);
+    assert.deepEqual(qingmei.getQingmeiProgress(), view);
+    assert.deepEqual(counters, [f.reads.length, f.bagReads, f.writes.length, f.reports]);
+  }
+  const view = qingmei.getQingmeiProgress();
+  assert.deepEqual(view.receipts.map(x => x.amount), ['24', '100', '980', '980', '1470']);
+  assert.deepEqual(view.receipts.map(x => x.round ?? null), [null, null, 1, 2, null]);
+  assert.equal(view.receipts[1].base, '300');
+  assert.equal(view.fruitUsage.used, 100);
+  assert.deepEqual(f.readJournal().receipts, view.receipts);
+  const socket = f.socket;
+  f.socket = { readyState: 1 };
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  f.socket = socket;
+  f.now += 86400;
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  f.now -= 86400;
+  f.gid = '500';
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  f.gid = '42';
+  qingmei.onBagDelta([{ item: { id: 40017 }, delta: 1 }]);
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  assert.deepEqual((await panel()).receipts, view.receipts);
+});
+
+test('无回执不记成功，历史损坏或额外字段不影响实际操作和预算', async t => {
+  const f = await fixture(t);
+  const good = { at: 12345, action: 'start', amount: '4', base: '12', auto: false };
+  f.writeJournal({ receipts: [{ ...good, amount: '-7' }, { ...good, uid: 'hidden' }, { action: 'settle' }], autoFruitUsed: 4 });
+  const start = await panel();
+  assert.deepEqual(start.receipts, [good]);
+  assert.equal(start.fruitUsage.used, 4);
+  f.empty = true;
+  await assert.rejects(qingmei.claimQingmeiDailySeed({ stamp: start.stamp, confirm: true }), /缺少匹配/);
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  assert.deepEqual((await panel()).receipts, [good]);
+  const { recent } = require('../src/services/black-plum-receipts');
+  assert.deepEqual(recent({}), []);
+  assert.equal(recent(Array.from({ length: 14 }, (_, i) => ({ ...good, at: i + 1 })))[0].at, 3);
+});
+
+test('当天到账晚于领奖操作，第二次巡查只核账，库存从 22 变成 46 后通知页面一次', async t => {
+  const f = await fixture(t);
+  f.items = [{ uid: '7', id: 20017, count: '22' }];
+  const warehouse = require('../src/services/warehouse');
+  const invalidated = t.mock.method(warehouse, 'invalidatePanelBagCache', () => {});
+  await save(f, { claim: true });
+  const step = steps(t);
+  f.empty = true;
+  await step();
+  assert.deepEqual(f.writes, [4]);
+  assert.equal(f.readJournal().claimedDay, undefined);
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  assert.ok(qingmei.nextAt() - Date.now() <= 8000);
+  f.claimed = true;
+  f.items[0].count = '46';
+  const { snapshot } = await step();
+  assert.equal(snapshot.lastResult.action, 'claimSeed');
+  assert.equal(snapshot.dailySeed.claimed, true);
+  assert.equal(snapshot.actions.claimSeed.enabled, false);
+  assert.equal(snapshot.seedBalance, '46');
+  assert.equal(snapshot.pending, false);
+  assert.deepEqual(snapshot.receipts.map(x => [x.action, x.auto, x.amount, x.recovered]), [['claimSeed', true, '24', true]]);
+  const journal = f.readJournal();
+  assert.equal(journal.claimDay, journal.claimedDay);
+  assert.equal(journal.claimAttempt, undefined);
+  assert.equal(invalidated.mock.callCount(), 1);
+  const reads = f.reads.length;
+  assert.deepEqual(qingmei.getQingmeiProgress(), snapshot);
+  assert.equal(f.reads.length, reads);
+  await step();
+  assert.equal(f.readJournal().receipts.length, 1);
+  assert.deepEqual(f.writes, [4]);
+});
+
+test('领奖同时返回其他物品时核对本期子活动，不能仅凭无关奖励宣布到账', async t => {
+  const f = await fixture(t);
+  f.otherReward = true;
+  f.childOnly = true;
+  const { snapshot } = await qingmei.claimQingmeiDailySeed(await f.input());
+  assert.equal(snapshot.dailySeed.claimed, true);
+  assert.equal(snapshot.receipts.length, 1);
+  assert.equal(snapshot.receipts[0].auto, false);
+  f.now += 86400;
+  f.claimed = false;
+  f.childOnly = false;
+  await assert.rejects(qingmei.claimQingmeiDailySeed(await f.input()), /回执/);
+  assert.equal(f.readJournal().receipts.length, 1);
+  assert.equal((await panel()).pending, true);
+  assert.deepEqual(f.writes, [4, 4]);
+});
+
+test('重启时旧记录只剩发送日，凭当日精确领取状态补齐一次，来源不臆断', async t => {
+  const f = await fixture(t);
+  const day = Math.floor((f.now + 28800) / 86400);
+  const saved = { revision: 3, claim: true, plant: false, brew: false, share: false, rounds: 3 };
+  f.writeJournal({ claimDay: day, policy: saved });
+  f.claimed = true;
+  f.items = [{ uid: '7', id: 20017, count: '46' }];
+  for (const bad of ['dailyError', 'wrongGrant', 'wrongCount', 'duplicate', 'wrongParent', 'notClaimed']) {
+    f.dailyError = bad === 'dailyError';
+    f.grant.grant_id = bad === 'wrongGrant' ? 7 : 5;
+    f.grant.item.count = bad === 'wrongCount' ? 12 : 24;
+    f.duplicate = bad === 'duplicate';
+    f.parent = bad === 'wrongParent' ? 99 : 0;
+    f.claimed = bad !== 'notClaimed';
+    const s = await qingmei.getQingmeiActivity();
+    assert.equal(s.pending, true, bad);
+    assert.equal(s.actions.claimSeed.enabled, false, bad);
+    assert.deepEqual(s.receipts, [], bad);
+    assert.equal(f.readJournal().claimedDay, undefined, bad);
+  }
+  f.claimed = true;
+  const state = await panel();
+  assert.equal(state.pending, false);
+  assert.deepEqual(state.receipts.map(x => [x.auto, x.recovered, x.amount]), [[null, true, '24']]);
+  const j = f.readJournal();
+  assert.deepEqual(j.policy, saved);
+  assert.equal(j.claimedDay, day);
+  assert.equal(j.lastResult.action, 'claimSeed');
+  await qingmei.getQingmeiActivity();
+  assert.deepEqual(f.readJournal(), j);
+  f.now += 86400;
+  f.writeJournal({ claimDay: day });
+  assert.equal((await panel()).dailySeed.claimed, true);
+  assert.equal(f.readJournal().claimedDay, undefined);
+  assert.deepEqual(f.writes, []);
+});
+
+test('中断后的重启只读核对领取状态，背包变多本身不能解除暂停或给托管记功', async t => {
+  const f = await fixture(t);
+  const key = require.resolve('../src/services/qingmei-activity');
+  f.items = [{ uid: '7', id: 20017, count: '22' }];
+  f.fail = new Error('connection closed');
+  await assert.rejects(qingmei.claimQingmeiDailySeed(await f.input()), /connection closed/);
+  delete require.cache[key];
+  const other = require(key);
+  f.fail = null;
+  f.items[0].count = '46';
+  assert.equal((await other.getQingmeiActivity()).pending, true);
+  assert.equal(f.readJournal().claimedDay, undefined);
+  f.items[0].count = '58';
+  f.claimed = true;
+  const state = await other.getQingmeiActivity();
+  assert.equal(state.pending, false);
+  assert.equal(state.receipts[0].recovered, true);
+  assert.equal(state.receipts[0].auto, null);
+  assert.deepEqual(f.writes, [4]);
+});
+
+test('手动领种即使未开托管也能在五秒后自动只读核对一次，完成后不再巡查', async t => {
+  const f = await fixture(t);
+  await save(f, { claim: false, plant: false, brew: false, share: false });
+  const step = steps(t);
+  await step();
+  assert.equal(qingmei.nextAt(), Infinity);
+  f.empty = true;
+  f.items = [{ uid: '9', id: 20017, count: '22' }];
+  await assert.rejects(qingmei.claimQingmeiDailySeed(await f.input()), /回执/);
+  assert.equal(qingmei.nextAt() - Date.now(), 5000);
+  assert.equal((await panel()).dailySeed.verifying, true);
+  f.claimed = true;
+  f.items[0].count = '46';
+  const { snapshot } = await step();
+  assert.equal(snapshot.dailySeed.claimed, true);
+  assert.equal(snapshot.dailySeed.verifying, false);
+  assert.deepEqual(snapshot.receipts.map(r => [r.auto, r.recovered]), [[false, true]]);
+  assert.deepEqual(f.writes, [4]);
+  assert.equal(qingmei.nextAt(), Infinity);
+  assert.equal(qingmei.getQingmeiProgress().lastResult.at, snapshot.lastResult.at);
+});
+
+test('提前收获的确认事件和背包推送合并唤醒，不凭事件虚构库存或越权扣果', async t => {
+  const f = await fixture(t);
+  f.items = [];
+  const step = steps(t);
+  const field = { count: 2, nextAt: f.now + 299 };
+  t.mock.method(require('../src/services/farming-orchestrator'), 'getCropProgress', () => field);
+  t.mock.method(require('../src/models/store'), 'isAutomationOn', () => true);
+  await save(f, { claim: false, plant: false, brew: true, share: false, rounds: 3, fruitLimit: 20, fruitReserve: 9 });
+  await step();
+  const deadline = qingmei.nextAt(), reads = f.bagReads;
+  assert.equal(deadline - Date.now(), 300000);
+  const harvest = event => qingmei.onHarvested(event);
+  for (const event of [{}, { cropIds: [40017], fruitIds: [1020017] }, { cropIds: [1020016] }, { fruitIds: ['40017'] }]) {
+    assert.equal(harvest(event), false);
+    assert.equal(qingmei.getHarvestAt(), 0);
+    assert.equal(qingmei.nextAt(), deadline);
+  }
+  assert.equal(harvest({ cropIds: [1020017] }), true);
+  assert.equal(qingmei.getHarvestAt(), Date.now());
+  assert.equal(qingmei.nextAt() - Date.now(), 3000);
+  assert.notEqual(qingmei.onBagDelta([{ item: { id: 40017 }, delta: 20 }]), true);
+  assert.equal(f.bagReads, reads);
+  assert.deepEqual(f.writes, []);
+  await step(() => false);
+  assert.equal(f.bagReads, reads);
+  await step();
+  assert.deepEqual(f.writes, []);
+  assert.equal((await panel()).guide.harvestAt, qingmei.getHarvestAt());
+  assert.equal(qingmei.onBagDelta([{ item: { id: 40017 }, delta: '20' }]), true);
+  assert.equal(harvest({ fruitIds: [40017] }), false);
+  assert.equal(qingmei.nextAt() - Date.now(), 3000);
+  f.items = [{ uid: '17', id: 40017, count: '19' }];
+  await step();
+  assert.deepEqual(f.writes, [14]);
+  assert.equal(f.readJournal().autoFruitUsed, 10);
+  f.gid = '77';
+  assert.equal(qingmei.getHarvestAt(), 0);
+  f.gid = '42';
+  f.now += 86400;
+  assert.equal(qingmei.getHarvestAt(), 0);
+});
+
+test('未开酿造时提前收获只提示页面，次日和活动结束不展示过期通知', async t => {
+  const f = await fixture(t);
+  await save(f, { brew: false, claim: false, share: false });
+  await steps(t)();
+  assert.equal(qingmei.nextAt(), Infinity);
+  await panel();
+  const seen = f.bagReads;
+  assert.equal(qingmei.onHarvested({ fruitIds: [40017] }), false);
+  assert.equal(f.bagReads, seen);
+  assert.equal(qingmei.nextAt(), Infinity);
+  assert(qingmei.getHarvestAt() > 0);
+  await panel();
+  assert.equal(f.bagReads, seen + 1);
+  f.now = qingmei.QINGMEI_ACTIVITY_END_SEC + 1;
+  assert.equal(qingmei.onHarvested({ fruitIds: [40017] }), false);
+  assert.equal(qingmei.getHarvestAt(), 0);
   assert.deepEqual(f.writes, []);
 });
