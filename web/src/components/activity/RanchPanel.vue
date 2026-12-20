@@ -388,14 +388,15 @@ const collectHint = computed(() => {
   return '按材料和今日额度补齐缺少的品种，集齐后暂停培育。'
 })
 const refreshAtBoundary = ref(false)
-let lastBoundary = 0
-watch(() => props.accountId, () => { lastBoundary = 0 }, { flush: 'sync' })
+const lastBoundary = new Map<string, number>()
+watch(() => props.accountId, () => lastBoundary.clear(), { flush: 'sync' })
 watch(() => [props.accountId, ranch.state, ranch.view, ranch.shopId] as const, ([id, state, view, shop], _, onCleanup) => {
   refreshAtBoundary.value = false
-  const next = state?.shine?.nextChange
-  if (!id || view !== 'shine' || !next || !Number.isSafeInteger(next.at) || next.at <= state.serverTime
+  const next = view === 'shine' ? state?.shine?.nextChange : view === 'animals' ? state?.feedChange : null
+  const scope = `${view}:${shop}`
+  if (!id || !next || !Number.isSafeInteger(state.serverTime) || !Number.isSafeInteger(next.at) || next.at <= state.serverTime
     || !Number.isSafeInteger(next.remainingMs) || next.remainingMs < 0 || next.remainingMs > 7 * 86400000
-    || lastBoundary === next.at)
+    || lastBoundary.get(scope) === next.at)
     return
   const generation = viewGeneration
   refreshAtBoundary.value = true
@@ -407,7 +408,7 @@ watch(() => [props.accountId, ranch.state, ranch.view, ranch.shopId] as const, (
       || selectedBusy.value || (typeof document !== 'undefined' && document.hidden))
       return
     due = false
-    lastBoundary = next.at
+    lastBoundary.set(scope, next.at)
     refreshAtBoundary.value = false
     // A single visible read, without the manual retry loop or any game write.
     void ranch.refresh(view, shop)
@@ -500,6 +501,9 @@ const shineStock = computed(() => {
   }
 })
 // Shelf slots are local to one facility. A second coop can reuse the same number.
+function shineSlotKey(animal: { ranchId: string, slot: number }) {
+  return `${animal.ranchId}-${animal.slot}`
+}
 const shineShelves = computed(() => {
   const result = new Map<string, string>()
   for (const animal of shineStock.value.raised) {
@@ -511,7 +515,7 @@ const shineShelves = computed(() => {
       continue
     const detail = (shelf.products || []).filter((item: any) => Number(item.count) > 0)
       .map((item: any) => item.name + ' × ' + item.count).join('、')
-    result.set(animal.ranchId + '-' + animal.slot, detail || '可收取')
+    result.set(shineSlotKey(animal), detail || '可收取')
   }
   return result
 })
@@ -543,6 +547,51 @@ const shineStep = computed(() => {
     return { action: 'displayShine', input: { uid: pick.uid }, text: '放置' + pick.name + ' · ' + pick.score + ' 分' }
   return null
 })
+// Use the server's forecast. The timer only requests a new quantity.
+const feedClock = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+})
+const feedNotice = computed(() => {
+  const at = ranch.state?.feedChange?.at
+  if (Number.isSafeInteger(at) && at > ranch.state.serverTime && at - ranch.state.serverTime <= 7 * 86400000)
+    return `预计 ${feedClock.format(at)} 耗尽（北京时间）`
+  const machines = facilities.value.filter((row: any) => row.active && row.moduleType === 8)
+  const empty = machines.length && machines.every((row: any) => row.feed?.count === 0 && row.feed.status > 0)
+  return empty && animals.value.length ? '牧草机已空' : ''
+})
+const feedStrategy = computed(() => {
+  const saved = ranch.automation
+  const policy = saved?.policy
+  if (!policy?.enabled)
+    return policy ? '牧场自动化已暂停。' : ''
+  if (policy.growGrass) {
+    if (saved.forageOrderPending)
+      return '正在核对购种记录，自种期间不买成品牧草。'
+    const budget = policy.grassSeedDailyGold
+    if (budget === 0)
+      return '只用库存种子，不购种、不买成品牧草。'
+    const spent = Number(saved.usage?.['forage:1001'] ?? 0)
+    if (Number.isSafeInteger(budget) && budget > 0) {
+      if (Number.isSafeInteger(spent) && spent >= budget)
+        return '今日购种预算已用完，只用库存种子，不买成品牧草。'
+      return `自种优先，每日购种上限 ${budget} 金币，不买成品牧草。`
+    }
+    return '自种优先，不买成品牧草。'
+  }
+  if (policy.smartFeed) {
+    const threshold = policy.smartFeedThreshold
+    const when = Number.isSafeInteger(threshold) && threshold > 0 ? `余量不超过 ${threshold} 份时` : '用空时'
+    return `${when}先用背包牧草，缺口可用金券补购。`
+  }
+  return ''
+})
+
 const shineFeed = computed(() => {
   if (!shineStock.value.raised.some((animal: any) => animal.grassBlocked && !animal.canHarvest && !animal.canProduce))
     return null
@@ -594,6 +643,12 @@ const shineAdvice = computed(() => {
     return '下一轮开放前仍可放养、收获和查看已有动物。'
   return '在培育所获得幼崽，放入窝舍养至成熟。收获后可放置装扮。'
 })
+function hasShineProgress(animal: any) {
+  const { stage, produceCount, maxProduceCount } = animal
+  return [3, 4, 5].includes(stage)
+    && Number.isSafeInteger(maxProduceCount) && maxProduceCount > 0
+    && Number.isSafeInteger(produceCount) && produceCount >= 0 && produceCount <= maxProduceCount
+}
 function shinePhase(animal: any) {
   if (animal.canHarvest || animal.canProduce || animal.grassBlocked)
     return stage(animal)
@@ -880,6 +935,24 @@ defineExpose({ refresh })
             </li>
           </ul>
         </details>
+        <div v-if="feedNotice" class="auto-surface auto-row auto-note mb-4 text-sm" role="status" data-feed-status>
+          <div class="min-w-0">
+            <p class="font-semibold tabular-nums">
+              <span class="i-carbon-sprout mr-1" aria-hidden="true" />
+              {{ feedNotice }}
+            </p>
+            <p v-if="feedStrategy" class="mt-1 leading-relaxed">
+              {{ feedStrategy }}
+            </p>
+          </div>
+          <button
+            v-if="ranch.automation?.policy"
+            type="button" class="auto-button" @click="openRanchSettings('feed')"
+          >
+            查看供草设置
+            <span aria-hidden="true" class="i-carbon-arrow-right" />
+          </button>
+        </div>
         <div class="grid gap-3 lg:grid-cols-2">
           <article v-for="facility in facilities" :id="`ranch-facility-${facility.id}`" :key="facility.id" ref="facilityCards" tabindex="-1" class="ranch-card min-w-0 rounded-xl border border-gray-200 p-3.5 shadow-sm dark:border-gray-700">
             <h3 class="flex items-center gap-2 font-semibold">
@@ -919,7 +992,9 @@ defineExpose({ refresh })
             </div>
             <template v-if="facility.feed">
               <p class="my-2 text-sm">
-                牧草机 {{ facility.feed.count }} / {{ facility.capacity }} · <span v-if="facility.feed.remainingSec != null">剩余约 {{ Math.ceil(Number(facility.feed.remainingSec) / 60) }} 分钟</span><span v-else>当前未提供计时</span>
+                牧草机 {{ facility.feed.count }} / {{ facility.capacity }}
+                <span v-if="!feedNotice && facility.feed.remainingSec != null"> · 读取时约剩 {{ Math.ceil(Number(facility.feed.remainingSec) / 60) }} 分钟</span>
+                <span v-else-if="!feedNotice"> · 当前未提供计时</span>
               </p>
               <div class="flex flex-wrap items-center gap-2">
                 <input v-model="quantities[`grass-${facility.id}`]" class="ranch-quantity" type="number" min="1" :max="grassMax(facility)" :aria-label="`${facility.name}补草数量`" :placeholder="String(grassMax(facility))">
@@ -1030,7 +1105,7 @@ defineExpose({ refresh })
             <div>在养闪耀<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.incomplete ? (shineStock.raised.length ? '≥' + shineStock.raised.length : '—') : shineStock.raised.length }}</strong></div>
             <div>窝舍空位<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.incomplete || !shineStock.coops.length ? '—' : shineStock.room }}</strong></div>
           </div>
-          <div class="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-2 rounded-xl bg-white/70 px-2 py-2 text-xs font-medium tabular-nums dark:bg-black/15" aria-label="闪耀装扮概览">
+          <div class="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-2 rounded-xl bg-white/70 px-2 py-2 text-xs font-medium tabular-nums dark:bg-black/15" role="group" aria-label="闪耀装扮概览">
             <span class="inline-flex items-center gap-1 text-teal-800 dark:text-teal-200">
               <span class="i-carbon-star-filled" aria-hidden="true" />展示中 {{ displayedShineCount(shine.display?.used, true) }}
             </span>
@@ -1057,12 +1132,20 @@ defineExpose({ refresh })
             </div>
           </details>
           <p class="mt-3 border-t border-teal-600/15 pt-3 text-sm leading-relaxed">{{ shineAdvice }}</p>
-          <div v-if="shineFeed" class="auto-surface auto-row auto-note is-cost mt-3 text-sm" role="status">
-            <span>
-              <span v-if="shineFeed.machine !== null">牧草机余量 {{ shineFeed.machine }} 份</span>
-              <span v-else>牧草机余量 —</span>
-              · 背包 {{ shineFeed.stock === null ? '—' : `${shineFeed.stock} 份` }}
-            </span>
+          <div v-if="shineFeed" class="auto-surface auto-row auto-note is-cost mt-3 text-sm" role="status" data-feed-status>
+            <div class="min-w-0">
+              <p class="font-semibold tabular-nums">
+                <span v-if="shineFeed.machine !== null">牧草机余量 {{ shineFeed.machine }} 份</span>
+                <span v-else>牧草机余量 —</span>
+                · 背包 {{ shineFeed.stock === null ? '—' : `${shineFeed.stock} 份` }}
+              </p>
+              <p v-if="feedNotice" class="mt-1 tabular-nums">
+                {{ feedNotice }}
+              </p>
+              <p v-if="feedStrategy" class="mt-1 leading-relaxed">
+                {{ feedStrategy }}
+              </p>
+            </div>
             <button
               v-if="ranch.automation?.policy"
               type="button" class="auto-button" @click="openRanchSettings('feed')"
@@ -1073,7 +1156,7 @@ defineExpose({ refresh })
           </div>
           <p v-if="refreshAtBoundary" class="mt-2 inline-flex items-center gap-1.5 text-xs text-teal-800 dark:text-teal-200">
             <span aria-hidden="true" class="i-carbon-time" />
-            培育次数、动物状态和展示产出到点自动刷新，确认操作时暂停
+            培育次数、阶段、供草与产出到点自动刷新，确认时暂停
           </p>
           <ul v-if="shineStock.raised.length" aria-label="在养闪耀动物" class="mt-2 space-y-1.5">
             <li v-for="animal in shineStock.raised" :key="animal.ranchId + '-' + animal.id" class="flex flex-wrap items-center justify-between gap-1 rounded-lg bg-white/75 px-2.5 py-2 text-xs dark:bg-slate-900/55">
@@ -1083,12 +1166,12 @@ defineExpose({ refresh })
                 <span v-if="animal.shineFromScene && animal.slot > 0" class="rounded-md bg-teal-600/10 px-1.5 py-0.5 font-medium text-teal-800 dark:text-teal-200">{{ animal.slot }} 号窝位</span>
               </span>
               <span class="tabular-nums">{{ shinePhase(animal) }}</span>
-              <div v-if="animal.stage === 3 || shineShelves.has(animal.ranchId + '-' + animal.slot)" class="w-full flex flex-wrap items-center justify-between gap-1.5 tabular-nums">
-                <span v-if="animal.stage === 3 && animal.maxProduceCount && animal.produceCount != null" class="opacity-80">
+              <div v-if="hasShineProgress(animal) || shineShelves.has(shineSlotKey(animal))" class="w-full flex flex-wrap items-center justify-between gap-1.5 tabular-nums">
+                <span v-if="hasShineProgress(animal)" class="opacity-80">
                   生产 {{ animal.produceCount }}/{{ animal.maxProduceCount }}
                 </span>
-                <span v-if="shineShelves.has(animal.ranchId + '-' + animal.slot)" class="rounded-md bg-teal-500/10 px-2 py-1 font-medium text-teal-800 dark:text-teal-200">
-                  货架可收 · {{ shineShelves.get(animal.ranchId + '-' + animal.slot) }}
+                <span v-if="shineShelves.has(shineSlotKey(animal))" class="rounded-md bg-teal-500/10 px-2 py-1 text-teal-800 font-medium dark:text-teal-200">
+                  货架可收 · {{ shineShelves.get(shineSlotKey(animal)) }}
                 </span>
               </div>
             </li>
