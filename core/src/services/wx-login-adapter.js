@@ -442,15 +442,16 @@ async function checkSession(sessionId, entry) {
         }
     }
     catch (error) {
+        const denied = error?.httpStatus === 403 && ['qr_poll', 'oauth_callback', 'login_buffer'].includes(error.wxStage);
         if (error?.wxStage === 'oauth_callback') {
             logCredentialFailure('微信授权兑换未完成', error);
-            retireQrSession(sessionId, entry);
         } else if (error?.wxStage === 'login_buffer') {
             logCredentialFailure('微信登录凭据兑换未完成', error);
-        } else if (error?.wxStage === 'qr_registration') {
-            retireQrSession(sessionId, entry);
         }
-        return { Success: false, definitive: ['oauth_callback', 'qr_registration'].includes(error?.wxStage),
+        const definitive = denied || ['oauth_callback', 'qr_registration'].includes(error?.wxStage);
+        if (definitive) retireQrSession(sessionId, entry);
+        return { Success: false, definitive,
+            ...(denied ? { wxStage: error.wxStage, httpStatus: 403 } : {}),
             Message: `检查登录状态失败: ${errorMessage(error)}` };
     }
 }
@@ -636,7 +637,15 @@ async function issueFarmCode(openid, options = {}) {
     }
     catch (error) {
         if (error?.wxStage === 'node_discovery') {
-            logger.warn('微信登录节点发现失败', nodeDiscoveryDiagnostic(error));
+            const diagnostic = nodeDiscoveryDiagnostic(error);
+            logger.warn('微信登录节点发现失败', diagnostic);
+            const { stage, httpStatus } = diagnostic;
+            if (httpStatus !== null) {
+                const Message = httpStatus === 403
+                    ? '微信登录节点查询被拒绝（HTTP 403）'
+                    : `微信登录节点查询失败（HTTP ${httpStatus}）`;
+                return { Success: false, definitive: false, Message, wxStage: stage, httpStatus };
+            }
             return { Success: false, definitive: false, Message: '获取 Code 失败，微信登录节点发现遇到网络问题，请稍后重试' };
         }
         logger.warn('wx code request failed', credentialFailureDiagnostic(error));

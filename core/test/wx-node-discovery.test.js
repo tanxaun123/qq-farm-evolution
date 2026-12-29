@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const filename = path.join(__dirname, '../src/services/wx-login/native-protocol.js');
 const source = fs.readFileSync(filename, 'utf8');
-const transientCodes = ['EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'];
+const transientCodes = ['EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET'];
 const empty = { dns: { domainlist: [] } };
 const ok = data => ({ ok: true, status: 200, json: async () => data });
 const networkError = code => new TypeError('fetch failed', { cause: Object.assign(new Error('fixture-private-network'), { code }) });
@@ -22,13 +22,18 @@ async function recovered(operation, interruption) {
 }
 
 function fixture(...answers) {
+  return networkFixture({}, null, ...answers);
+}
+
+function networkFixture(env, axios, ...answers) {
   const calls = [];
   const timers = new Map();
   const module = { exports: {} };
   vm.runInNewContext(source + '\nexports.fixtureTargets = targets;', {
-    module, exports: module.exports, Buffer, AbortController, SyntaxError,
+    module, exports: module.exports, Buffer, AbortController, SyntaxError, process: { env },
     require(name) {
-      if (name === 'node:crypto') return require(name);
+      if (['node:crypto', 'node:url', 'node:stream/consumers'].includes(name)) return require(name);
+      if (name === 'axios') return axios;
       assert.equal(name, 'node:net');
       return { isIP: require('node:net').isIP };
     },
@@ -50,7 +55,7 @@ function fixture(...answers) {
     expire() {
       assert.equal(timers.size, 1);
       const { callback, delay } = timers.values().next().value;
-      assert.equal(delay, 3000);
+      assert.equal(delay, env.https_proxy || env.HTTPS_PROXY ? 5000 : 3000);
       callback();
     },
   };
@@ -94,14 +99,17 @@ for (const kind of ['long', 'short']) {
     for (const code of transientCodes) {
       const interruption = networkError(code);
       const f = fixture(rejected(interruption), () => ok({ dns: { domainlist: [candidate] } }));
-      assert.deepEqual(await recovered(f.targets(kind), interruption), [{ ip: '192.0.2.1', port: 8080 }]);
-      assert.equal(f.calls.length, 2);
+      const [discovery] = await Promise.allSettled([f.targets(kind)]);
+      assert.equal(f.calls.length, 2, 'a transient transport failure must trigger one retry');
+      if (discovery.status === 'rejected') throw discovery.reason;
+      assert.deepEqual(discovery.value, [{ ip: '192.0.2.1', port: 8080 }]);
       const [first, second] = f.calls;
       assert.notEqual(first.options.signal, second.options.signal);
       for (const { requestUrl, options } of f.calls) {
         const { signal, ...request } = options;
         assert.equal(requestUrl, first.requestUrl);
         const target = new URL(requestUrl);
+        assert.equal(target.protocol, 'https:');
         assert.equal(target.hostname, 'aedns.weixin.qq.com');
         assert.equal(target.pathname, '/cgi-bin/default/getdns');
         assert.deepEqual(structuredClone(request), {
@@ -127,6 +135,32 @@ for (const kind of ['long', 'short']) {
       assert.equal(f.calls[0].options.signal.aborted, true);
       assert.equal(f.timers.size, 0);
     }
+  });
+
+  test(kind + ' HTTPDNS recovers when the first HTTP 200 JSON body is interrupted by UND_ERR_SOCKET', async () => {
+    const port = kind === 'long' ? 8080 : 5000;
+    const candidate = domain(kind, kind === 'long' ? 'mmtlsovertcp' : 'http', ['192.0.2.1'], [port]);
+    const f = fixture(
+      () => ({ ok: true, status: 200, json: rejected(networkError('UND_ERR_SOCKET')) }),
+      () => ok({ dns: { domainlist: [candidate] } }),
+    );
+    let candidates;
+    await assert.doesNotReject(async () => { candidates = await f.targets(kind); });
+    assert.deepEqual(candidates, [{ ip: '192.0.2.1', port }]);
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls[1].requestUrl, f.calls[0].requestUrl);
+    assert.notEqual(f.calls[1].options.signal, f.calls[0].options.signal);
+    assert.equal(f.timers.size, 0);
+  });
+
+  test(kind + ' HTTPDNS classifies two interrupted HTTP 200 JSON bodies as a transient network failure', async () => {
+    const interruptedBody = () => ({ ok: true, status: 200, json: rejected(networkError('UND_ERR_SOCKET')) });
+    const f = fixture(interruptedBody, interruptedBody);
+    await assert.rejects(f.targets(kind), failure(kind, 'transient_network'));
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls[1].requestUrl, f.calls[0].requestUrl);
+    assert.notEqual(f.calls[1].options.signal, f.calls[0].options.signal);
+    assert.equal(f.timers.size, 0);
   });
 
   test(kind + ' HTTPDNS retains original fallback for valid empty candidates', async () => {
@@ -205,4 +239,73 @@ test('HTTPDNS fails safely on unknown network errors, bad JSON and malformed nod
     assert.equal(f.calls.length, 1);
     assert.equal(f.timers.size, 0);
   }
+});
+
+test('HTTPS discovery works when the environment requires an HTTPS proxy and direct DNS fails', async () => {
+  const { Readable } = require('node:stream');
+  const requests = [];
+  const env = { HTTPS_PROXY: 'fixture-proxy' };
+  const f = networkFixture(env, {
+    async get(url, options) {
+      requests.push({ url, options });
+      return { status: 200, data: Readable.from([Buffer.from(JSON.stringify(empty))]) };
+    },
+  }, rejected(networkError('EAI_AGAIN')), rejected(networkError('EAI_AGAIN')));
+  assert.equal((await f.targets('long')).length, 1);
+  assert.equal(f.calls.length, 0);
+  assert.equal(requests.length, 1);
+  const { url, options } = requests[0];
+  const target = new URL(url);
+  assert.equal(target.protocol, 'https:');
+  assert.equal(target.hostname, 'aedns.weixin.qq.com');
+  assert.equal(target.pathname, '/cgi-bin/default/getdns');
+  assert.deepEqual(Object.fromEntries(target.searchParams), {
+    clientversion: '0', devicetype: 'Windows', uin: '0', format: 'json',
+  });
+  assert.deepEqual(Object.keys(options.headers), ['User-Agent']);
+  assert.equal(options.maxRedirects, 0);
+  assert.equal(options.responseType, 'stream');
+  assert.equal(options.signal.aborted, false);
+  assert.equal(f.timers.size, 0);
+});
+
+test('HTTPS discovery via proxy never retries a refusal, switches to plaintext or ignores TLS errors', async () => {
+  const env = { https_proxy: 'fixture-proxy' };
+  for (const status of [301, 403, 407, 503, null]) {
+    let issued = 0;
+    let closed = 0;
+    const f = networkFixture(env, {
+      async get(_url, options) {
+        issued++;
+        if (!status) throw networkError('CERT_HAS_EXPIRED');
+        assert.equal(options.validateStatus(status), true);
+        return { status, data: { destroy() { closed++; } } };
+      },
+    });
+    await assert.rejects(f.targets('short'), failure('short', status ? 'http_status' : 'network', status ?? undefined));
+    assert.equal(issued, 1);
+    assert.equal(closed, status ? 1 : 0);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.timers.size, 0);
+  }
+});
+
+test('HTTPS proxy stalls are bounded and each retry uses a fresh signal', async () => {
+  const signals = [];
+  const f = networkFixture({ HTTPS_PROXY: 'fixture-proxy' }, {
+    get(_url, { signal }) {
+      signals.push(signal);
+      return waitForAbort(signal);
+    },
+  });
+  const result = f.targets('long').catch(error => error);
+  f.expire();
+  await new Promise(resolve => setImmediate(resolve));
+  f.expire();
+  failure('long', 'timeout')(await result);
+  assert.equal(signals.length, 2);
+  assert.notEqual(signals[0], signals[1]);
+  assert.ok(signals.every(signal => signal.aborted));
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.timers.size, 0);
 });
